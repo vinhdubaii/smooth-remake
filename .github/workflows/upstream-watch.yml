@@ -1,0 +1,79 @@
+# Once a week: is there a newer upstream release, and do the patches still fit it?
+# It only reports, in an issue. upstream.env is changed by hand.
+name: upstream-watch
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.look.outputs.tag }}
+      commit: ${{ steps.look.outputs.commit }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: look
+        run: |
+          . ./upstream.env
+          tag="$(gh api repos/fursonek/smooth/releases/latest --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected tag name: $tag" >&2; exit 1; }
+          git clone --quiet --filter=blob:none --no-checkout "$UPSTREAM_REPO" "$RUNNER_TEMP/upstream"
+          commit="$(git -C "$RUNNER_TEMP/upstream" rev-list -n 1 "$tag")"
+          if git -C "$RUNNER_TEMP/upstream" merge-base --is-ancestor "$commit" "$UPSTREAM_COMMIT"; then
+            echo "The pinned commit already has $tag."
+          elif gh issue list --state all --limit 500 --json title --jq '.[].title' | grep -qxF "Upstream $tag"; then
+            echo "$tag has been reported."
+          else
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          fi
+
+  try:
+    needs: look
+    if: needs.look.outputs.tag != ''
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.look.outputs.tag }}
+      COMMIT: ${{ needs.look.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          . ./upstream.env
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN" >> "$GITHUB_ENV"
+      - id: apply
+        continue-on-error: true
+        run: UPSTREAM_COMMIT="$COMMIT" bash scripts/prepare.sh
+      - id: build
+        if: steps.apply.outcome == 'success'
+        continue-on-error: true
+        run: bash scripts/build.sh
+      - name: Report
+        env:
+          APPLY: ${{ steps.apply.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          {
+            echo "Upstream released $TAG (\`$COMMIT\`)."
+            echo
+            echo "- Patches apply: **$APPLY**"
+            echo "- Check, test and build: **$BUILD**"
+            echo
+            echo "[Log]($RUN_URL). To move to it, set \`UPSTREAM_COMMIT\` in \`upstream.env\`."
+          } > report.md
+          gh issue create --title "Upstream $TAG" --body-file report.md
