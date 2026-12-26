@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 12:20:28 +0700
+Subject: [PATCH 2/2] Show the niri build in the version
+
+Set by SMOOTH_BUILD at build time. The plain version number stays what is
+compared and remembered.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016gLN128rxascbzhSfkekKr
+---
+ crates/core/src/release.rs         | 12 ++++++++++++
+ crates/shell/src/install.rs        |  5 +++--
+ crates/shell/src/main.rs           |  4 ++--
+ crates/shell/src/views/settings.rs |  4 ++--
+ 4 files changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/crates/core/src/release.rs b/crates/core/src/release.rs
+index 515e763f78328cbe9a0feebfb918f4a434346eeb..0cad5cfbf1c197463e4f7f3c188ef91fcecd6b8c 100644
+--- a/crates/core/src/release.rs
++++ b/crates/core/src/release.rs
+@@ -8,6 +8,14 @@ pub const REPO: &str = "fursonek/smooth";
+ /// Whether this build fetches new versions of itself. A patched build must not: a release of `REPO` would
+ /// put the program without the patches in its place.
+ pub const SELF_UPDATE: bool = false;
++
++/// The version as people see it, with what tells this build from the one it was made from. [`Version::own`]
++/// stays the plain number, which is what gets compared and remembered.
++pub fn shown() -> String {
++    // Set by the build; empty or missing for one made by hand.
++    let build = option_env!("SMOOTH_BUILD").filter(|b| !b.is_empty()).unwrap_or("niri.dev");
++    format!("{}-{build}", env!("CARGO_PKG_VERSION"))
++}
+ /// The file of a release that is the program.
+ const FILE: &str = "smooth.exe";
+ /// Nothing this program has a reason to be bigger than.
+@@ -170,6 +178,10 @@ mod tests {
+         read(&v.to_string())
+     }
+ 
++    #[test]
++    fn the_shown_version_keeps_the_plain_one_in_front() {
++        assert!(shown().starts_with(&format!("{}-niri.", Version::own())), "{}", shown());
++    }
+     #[test]
+     fn versions() {
+         let v = |s| Version::parse(s);
+diff --git a/crates/shell/src/install.rs b/crates/shell/src/install.rs
+index f4c51234c8b6e72b487ab5faf3d2240a75b1ef9e..297de15f8c8185c5f8cbb2c07d58af38eaa05c84 100644
+--- a/crates/shell/src/install.rs
++++ b/crates/shell/src/install.rs
+@@ -2,6 +2,7 @@
+ //! the connection to Claude Code. All of it belongs to the current user and can be undone.
+ use crate::win::{call, Call};
+ use smooth_core::i18n::tr;
++use smooth_core::release::shown;
+ use smooth_core::store::write_atomic;
+ use smooth_core::APP;
+ use smooth_platform::{apps, taskbar, util};
+@@ -82,7 +83,7 @@ pub fn install() -> Done {
+     let size = to.metadata().map(|m| m.len() / 1024).unwrap_or(0) as u32;
+     for (k, v) in [
+         ("DisplayName", APP),
+-        ("DisplayVersion", env!("CARGO_PKG_VERSION")),
++        ("DisplayVersion", &shown()),
+         ("Publisher", env!("CARGO_PKG_AUTHORS")),
+         ("DisplayIcon", &path),
+         ("InstallLocation", &home().to_string_lossy()),
+@@ -110,7 +111,7 @@ pub fn refresh() {
+         return;
+     }
+     let size = to.metadata().map(|m| m.len() / 1024).unwrap_or(0) as u32;
+-    let _ = util::reg_set_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion", env!("CARGO_PKG_VERSION"));
++    let _ = util::reg_set_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion", &shown());
+     let _ = util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, "EstimatedSize", size);
+ }
+ 
+diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
+index 1c9514d8355eb866c052879ef51e0a20b790a2a4..f657bf5855a2b4a79309e0480a940fc7101312a2 100644
+--- a/crates/shell/src/main.rs
++++ b/crates/shell/src/main.rs
+@@ -77,7 +77,7 @@ fn main() {
+         "--install" => end(install::install()),
+         "--uninstall" => end(install::uninstall()),
+         "--claude-statusline" => install::claude_line(),
+-        "--version" => println!("{} {}", smooth_core::APP, env!("CARGO_PKG_VERSION")),
++        "--version" => println!("{} {}", smooth_core::APP, smooth_core::release::shown()),
+         "--help" | "-h" | "/?" => println!("{HELP}"),
+         other => {
+             eprintln!("unknown option: {other}\n{HELP}");
+@@ -106,7 +106,7 @@ fn run(trial: bool) {
+     }
+     let before = std::panic::take_hook();
+     std::panic::set_hook(Box::new(move |p| {
+-        let text = format!("{} {}\n{p}\n{}\n", smooth_core::APP, env!("CARGO_PKG_VERSION"), std::backtrace::Backtrace::force_capture());
++        let text = format!("{} {}\n{p}\n{}\n", smooth_core::APP, smooth_core::release::shown(), std::backtrace::Backtrace::force_capture());
+         let _ = std::fs::write(util::data_dir().join("crash.txt"), text);
+         before(p);
+     }));
+diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/settings.rs
+index 36a67edef910497dc584515b5862bd702074525b..5469830ff01469131473023f6c0a79e395163982 100644
+--- a/crates/shell/src/views/settings.rs
++++ b/crates/shell/src/views/settings.rs
+@@ -6,7 +6,7 @@ use crate::ui::*;
+ use smooth_core::config::*;
+ use smooth_core::date::minutes;
+ use smooth_core::i18n::{plural, tr};
+-use smooth_core::release::{Version, SELF_UPDATE};
++use smooth_core::release::{shown, SELF_UPDATE};
+ use smooth_core::usage::seats;
+ use smooth_core::{rect, Rect};
+ use std::rc::Rc;
+@@ -448,7 +448,7 @@ fn rows(l: &mut List, p: Page) {
+         Page::About => {
+             l.section(smooth_core::APP);
+             let u = &st.update;
+-            let title = format!("{} {}", tr("Version"), Version::own());
++            let title = format!("{} {}", tr("Version"), shown());
+             let last = || u.looked.map_or(String::new(), |t| format!("{} {}", tr("looked at"), st.clock(minutes(t))));
+             match (&u.stage, u.newer()) {
+                 _ if !SELF_UPDATE => drop(l.row(&title, "", 0.0)),

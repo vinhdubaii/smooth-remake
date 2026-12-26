@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 12:14:57 +0700
+Subject: [PATCH 1/2] Turn self-update off in patched builds
+
+The releases of the original repository would replace a patched program
+with the unpatched one.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016gLN128rxascbzhSfkekKr
+---
+ crates/core/src/pl.txt             | 2 +-
+ crates/core/src/release.rs         | 3 +++
+ crates/shell/src/app.rs            | 6 +++---
+ crates/shell/src/update.rs         | 8 +++++++-
+ crates/shell/src/views/settings.rs | 9 ++++++---
+ 5 files changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/crates/core/src/pl.txt b/crates/core/src/pl.txt
+index 6d442d7a540e8eac337b51cd43a8dd920a049f23..c26016b0f9075daf982a23a4a88ebef89f0653db 100644
+--- a/crates/core/src/pl.txt
++++ b/crates/core/src/pl.txt
+@@ -336,7 +336,7 @@ There is no account and no tracking. Notes, codes, clipboard and screen time liv
+ Remember what I copy = Zapamiętuj, co kopiuję
+ Passwords from password managers are always skipped = Hasła z menedżerów haseł są zawsze pomijane
+ What goes online = Co łączy się z internetem
+-GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser. = GitHub jest pytany o nowe wersje, chyba że to wyłączysz. Reszta tylko, gdy ją włączysz: pogoda (Open-Meteo), kalendarze spod dodanych adresów, publiczna aktywność z GitHuba. Szukanie w internecie otwiera Twoją przeglądarkę.
++This build does not look for new versions. Other things go online only if you switch them on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser. = Ta wersja nie szuka aktualizacji. Inne rzeczy łączą się z siecią tylko, gdy je włączysz: pogoda (Open-Meteo), kalendarze spod dodanych adresów, publiczna aktywność z GitHuba. Szukanie w internecie otwiera Twoją przeglądarkę.
+ Your data = Twoje dane
+ Open folder = Otwórz folder
+ Version = Wersja
+diff --git a/crates/core/src/release.rs b/crates/core/src/release.rs
+index 02a9794c6d0d29f56e7302ccb34996448209901e..515e763f78328cbe9a0feebfb918f4a434346eeb 100644
+--- a/crates/core/src/release.rs
++++ b/crates/core/src/release.rs
+@@ -5,6 +5,9 @@ use std::fmt;
+ 
+ /// Where releases come from.
+ pub const REPO: &str = "fursonek/smooth";
++/// Whether this build fetches new versions of itself. A patched build must not: a release of `REPO` would
++/// put the program without the patches in its place.
++pub const SELF_UPDATE: bool = false;
+ /// The file of a release that is the program.
+ const FILE: &str = "smooth.exe";
+ /// Nothing this program has a reason to be bigger than.
+diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
+index 03b3c808277a4285959f665a4f03ea61b8453c67..053f23c471893972a27d8c59084f5cf8f953d0c6 100644
+--- a/crates/shell/src/app.rs
++++ b/crates/shell/src/app.rs
+@@ -14,7 +14,7 @@ use smooth_core::color::{Color, Palette};
+ use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
+ use smooth_core::edit::TextBox;
+ use smooth_core::i18n::tr;
+-use smooth_core::release::{Memory, News, Version};
++use smooth_core::release::{Memory, News, Version, SELF_UPDATE};
+ use smooth_core::stash::StashKind;
+ use smooth_core::store::{self, KeptTimer};
+ use smooth_core::tray_menu::{self, Foreground, MenuFocus};
+@@ -642,7 +642,7 @@ impl App {
+                 self.dirty |= topic::APPS | topic::PILL;
+             }
+             Tick::Update => {
+-                if self.st.cfg.general.updates && !self.st.update.busy() {
++                if SELF_UPDATE && self.st.cfg.general.updates && !self.st.update.busy() {
+                     crate::update::look(&self.link);
+                     self.after(Tick::Update, LOOK);
+                 }
+@@ -1863,7 +1863,7 @@ impl App {
+         }
+     }
+     pub fn look_for_update(&mut self) {
+-        if !self.st.update.busy() {
++        if SELF_UPDATE && !self.st.update.busy() {
+             self.st.update.stage = Stage::Looking;
+             self.dirty |= topic::UPDATE;
+             crate::update::look(&self.link);
+diff --git a/crates/shell/src/update.rs b/crates/shell/src/update.rs
+index 85ee6d04059c28cd45e8af6f3c21320bc5fef81f..726241762ba06b3baeadba5b29a29d4f5f14655c 100644
+--- a/crates/shell/src/update.rs
++++ b/crates/shell/src/update.rs
+@@ -4,7 +4,7 @@
+ use crate::jobs::{Link, Msg};
+ use crate::{guard, win};
+ use smooth_core::i18n::tr;
+-use smooth_core::release::{self, Memory, Release, LARGEST, REPO};
++use smooth_core::release::{self, Memory, Release, LARGEST, REPO, SELF_UPDATE};
+ use smooth_core::store;
+ use smooth_platform::util::{sha256, thread};
+ use smooth_platform::web;
+@@ -51,6 +51,9 @@ fn gh(args: &[&str]) -> Option<Vec<u8>> {
+ }
+ 
+ pub fn look(link: &Link) {
++    if !SELF_UPDATE {
++        return;
++    }
+     let link = link.clone();
+     thread("update", move || {
+         let path = format!("repos/{REPO}/releases/latest");
+@@ -67,6 +70,9 @@ pub fn look(link: &Link) {
+ 
+ /// Fetch it and put it in place. When that has worked, this program only has to end.
+ pub fn fetch(link: &Link, r: Release, trial: bool) {
++    if !SELF_UPDATE {
++        return;
++    }
+     let link = link.clone();
+     thread("update", move || {
+         let done = bytes(&link, &r).and_then(|b| replace(&exe(), &b, &r, trial));
+diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/settings.rs
+index 05547762bb18cc371c30a7104925634ab93f1490..36a67edef910497dc584515b5862bd702074525b 100644
+--- a/crates/shell/src/views/settings.rs
++++ b/crates/shell/src/views/settings.rs
+@@ -6,7 +6,7 @@ use crate::ui::*;
+ use smooth_core::config::*;
+ use smooth_core::date::minutes;
+ use smooth_core::i18n::{plural, tr};
+-use smooth_core::release::Version;
++use smooth_core::release::{Version, SELF_UPDATE};
+ use smooth_core::usage::seats;
+ use smooth_core::{rect, Rect};
+ use std::rc::Rc;
+@@ -442,7 +442,7 @@ fn rows(l: &mut List, p: Page) {
+             l.note(tr("There is no account and no tracking. Notes, codes, clipboard and screen time live in one folder on this PC and are never sent anywhere."));
+             l.toggle(tr("Remember what I copy"), tr("Passwords from password managers are always skipped"), cfg.feeds.clipboard, |c| c.feeds.clipboard ^= true);
+             l.section(tr("What goes online"));
+-            l.note(tr("GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
++            l.note(tr("This build does not look for new versions. Other things go online only if you switch them on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
+             l.button(tr("Your data"), "", tr("Open folder"), Act::Url(smooth_platform::util::data_dir().to_string_lossy().into_owned()));
+         }
+         Page::About => {
+@@ -451,6 +451,7 @@ fn rows(l: &mut List, p: Page) {
+             let title = format!("{} {}", tr("Version"), Version::own());
+             let last = || u.looked.map_or(String::new(), |t| format!("{} {}", tr("looked at"), st.clock(minutes(t))));
+             match (&u.stage, u.newer()) {
++                _ if !SELF_UPDATE => drop(l.row(&title, "", 0.0)),
+                 (Stage::Fetching(_) | Stage::Ready, _) => drop(l.row(&title, tr("Fetching the new version"), 0.0)),
+                 (_, Some(r)) => l.button(&title, &tr("Smooth {} is here").replace("{}", &r.version.to_string()), tr("See what is new"), Act::Open(What::Update)),
+                 (Stage::Looking, _) => drop(l.row(&title, tr("Looking for a new version…"), 0.0)),
+@@ -458,7 +459,9 @@ fn rows(l: &mut List, p: Page) {
+                 (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("This is the newest version"), last()), tr("Look again"), Act::LookForUpdate),
+                 (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
+             }
+-            l.toggle(tr("Look for new versions"), tr("Asks GitHub a few times a day; nothing is installed by itself"), cfg.general.updates, |c| c.general.updates ^= true);
++            if SELF_UPDATE {
++                l.toggle(tr("Look for new versions"), tr("Asks GitHub a few times a day; nothing is installed by itself"), cfg.general.updates, |c| c.general.updates ^= true);
++            }
+             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
+             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
+         }
