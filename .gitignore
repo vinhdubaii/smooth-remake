@@ -1,3 +1,5 @@
 /build/
 /target/
 /dist/
+/dist-probe/
+/probe-ci/
