@@ -43,3 +43,23 @@ jobs:
           name: smooth-niri-x64
           path: dist/
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hideprobe-x64
+          path: dist-probe/
+          if-no-files-found: error
+      # A first try on a real Windows. It is a server without the usual desktop, so what it says
+      # does not stand for Windows 11, and it never fails the build.
+      - name: Try the window probe on this runner
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          mkdir -p probe-ci
+          cd probe-ci
+          ../dist-probe/hideprobe.exe --auto
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: hideprobe-ci-report
+          path: probe-ci/
+          if-no-files-found: ignore
