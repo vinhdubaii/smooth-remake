@@ -10,7 +10,7 @@ tại commit ghim trong `upstream.env` rồi áp các file trong `patches/`.
 |---|---|---|
 | 0 | Script và GitHub Actions | xong |
 | 1 | Tắt tự cập nhật, hiện phiên bản `0.5.0-niri.N` | xong |
-| 2 | Thử cách ẩn cửa sổ | chưa |
+| 2 | Thử cách ẩn cửa sổ | đã có `hideprobe`, [chờ kết quả chạy thử](docs/stage2-probe.md) |
 | 3 | Công tắc DE/WM, cột và cuộn | chưa |
 | 4 | Phím điều khiển | chưa |
 | 5 | Workspace dọc, nhiều màn hình | chưa |
@@ -23,7 +23,7 @@ tại commit ghim trong `upstream.env` rồi áp các file trong `patches/`.
 
 | Workflow | Chạy khi | Kết quả |
 |---|---|---|
-| `ci` | push lên `main`, pull request, chạy tay | artifact `smooth-niri-x64` |
+| `ci` | push lên `main`, pull request, chạy tay | artifact `smooth-niri-x64`, `hideprobe-x64`, `hideprobe-ci-report` |
 | `release` | push tag `v0.5.0-niri.N`, hoặc chạy tay và nhập tag | release gồm exe, SHA-256, mã nguồn đã patch |
 | `upstream-watch` | thứ Hai hằng tuần, chạy tay | một issue khi bản gốc có release mới |
 

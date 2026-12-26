@@ -1,0 +1,1040 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 17:47:26 +0700
+Subject: [PATCH 4/4] Add hideprobe, to compare the ways of hiding a window
+
+A standalone example that hides windows of other programs in each way, brings
+them back, and reports what did not come back as it was.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01N5QBrsjEqD3vJbaAFQWPrF
+---
+ crates/platform/examples/hideprobe/gui.rs   | 158 +++++++
+ crates/platform/examples/hideprobe/main.rs  | 443 ++++++++++++++++++++
+ crates/platform/examples/hideprobe/shell.rs |  60 +++
+ crates/platform/examples/hideprobe/ways.rs  | 334 +++++++++++++++
+ 4 files changed, 995 insertions(+)
+ create mode 100644 crates/platform/examples/hideprobe/gui.rs
+ create mode 100644 crates/platform/examples/hideprobe/main.rs
+ create mode 100644 crates/platform/examples/hideprobe/shell.rs
+ create mode 100644 crates/platform/examples/hideprobe/ways.rs
+
+diff --git a/crates/platform/examples/hideprobe/gui.rs b/crates/platform/examples/hideprobe/gui.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5377638d1974f98f31fccc2c11ec6d82b672297d
+--- /dev/null
++++ b/crates/platform/examples/hideprobe/gui.rs
+@@ -0,0 +1,158 @@
++//! The two windows of the probe's own: one to try things on, and one that shows a live picture
++//! of a hidden window, whole and only its right half, to see what a preview would have to work with.
++use std::cell::Cell;
++use std::sync::mpsc::channel;
++use windows::core::*;
++use windows::Win32::Foundation::*;
++use windows::Win32::Graphics::Dwm::*;
++use windows::Win32::Graphics::Gdi::*;
++use windows::Win32::System::LibraryLoader::GetModuleHandleW;
++use windows::Win32::System::Threading::GetCurrentThreadId;
++use windows::Win32::UI::WindowsAndMessaging::*;
++
++fn register(class: PCWSTR, proc: WNDPROC) {
++    unsafe {
++        let c = WNDCLASSW {
++            lpfnWndProc: proc,
++            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
++            lpszClassName: class,
++            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
++            hbrBackground: HBRUSH(GetStockObject(WHITE_BRUSH).0),
++            ..Default::default()
++        };
++        RegisterClassW(&c);
++    }
++}
++fn run_messages() {
++    unsafe {
++        let mut m = MSG::default();
++        while GetMessageW(&mut m, None, 0, 0).as_bool() {
++            let _ = TranslateMessage(&m);
++            DispatchMessageW(&m);
++        }
++    }
++}
++
++thread_local!(static COUNT: Cell<u32> = const { Cell::new(0) });
++
++/// Orange on the left, blue on the right, and a number that goes up, so that it shows whether a
++/// picture of it is alive and which half of it is seen.
++unsafe extern "system" fn trial_proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
++    unsafe {
++        match message {
++            WM_TIMER => {
++                COUNT.set(COUNT.get() + 1);
++                let _ = InvalidateRect(Some(h), None, false);
++                LRESULT(0)
++            }
++            WM_PAINT => {
++                let mut p = PAINTSTRUCT::default();
++                let dc = BeginPaint(h, &mut p);
++                let mut r = RECT::default();
++                let _ = GetClientRect(h, &mut r);
++                let middle = r.right / 2;
++                for (part, colour) in [(RECT { right: middle, ..r }, 0x0030_90F0), (RECT { left: middle, ..r }, 0x00C0_6020)] {
++                    let brush = CreateSolidBrush(COLORREF(colour));
++                    FillRect(dc, &part, brush);
++                    let _ = DeleteObject(brush.into());
++                }
++                let n = COUNT.get();
++                for (x, side) in [(20, "LEFT"), (middle + 20, "RIGHT")] {
++                    let text: Vec<u16> = format!("{side} {n}").encode_utf16().collect();
++                    let _ = TextOutW(dc, x, 20, &text);
++                }
++                let _ = EndPaint(h, &p);
++                LRESULT(0)
++            }
++            WM_DESTROY => {
++                PostQuitMessage(0);
++                LRESULT(0)
++            }
++            _ => DefWindowProcW(h, message, w, l),
++        }
++    }
++}
++
++/// The body of the process that owns the test window: a program like any other to the probe.
++pub fn trial_window(title: &str) {
++    let class = w!("HideProbeTrial");
++    register(class, Some(trial_proc));
++    unsafe {
++        let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), class, &HSTRING::from(title), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 160, 720, 480, None, None, None, None) else { return };
++        SetTimer(Some(h), 1, 250, None);
++    }
++    run_messages();
++}
++
++unsafe extern "system" fn viewer_proc(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
++    unsafe {
++        match message {
++            WM_DESTROY => {
++                PostQuitMessage(0);
++                LRESULT(0)
++            }
++            _ => DefWindowProcW(h, message, w, l),
++        }
++    }
++}
++
++const WIDTH: i32 = 600;
++const HEIGHT: i32 = 260;
++
++/// Whole on the left, the right half alone on the right. Scaled to fit, not to the exact shape.
++fn picture(to: HWND, of: HWND) -> Result<()> {
++    unsafe {
++        let whole = DwmRegisterThumbnail(to, of)?;
++        let mut p = DWM_THUMBNAIL_PROPERTIES {
++            dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION,
++            fVisible: true.into(),
++            rcDestination: RECT { left: 0, top: 0, right: WIDTH / 2 - 4, bottom: HEIGHT },
++            ..Default::default()
++        };
++        DwmUpdateThumbnailProperties(whole, &p)?;
++        let size = DwmQueryThumbnailSourceSize(whole)?;
++        let half = DwmRegisterThumbnail(to, of)?;
++        p.dwFlags |= DWM_TNP_RECTSOURCE;
++        p.rcDestination = RECT { left: WIDTH / 2 + 4, top: 0, right: WIDTH, bottom: HEIGHT };
++        p.rcSource = RECT { left: size.cx / 2, top: 0, right: size.cx, bottom: size.cy };
++        DwmUpdateThumbnailProperties(half, &p)
++    }
++}
++
++/// The window with the pictures, on a thread of its own, so that it lives while the probe waits
++/// for an answer. It goes, and its pictures with it, when this is dropped.
++pub struct Viewer {
++    thread: u32,
++    join: Option<std::thread::JoinHandle<()>>,
++}
++impl Viewer {
++    pub fn open(of: isize) -> std::result::Result<Viewer, String> {
++        let (tx, rx) = channel();
++        let join = std::thread::spawn(move || {
++            let class = w!("HideProbeViewer");
++            register(class, Some(viewer_proc));
++            let made = unsafe {
++                let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
++                let mut r = RECT { left: 0, top: 0, right: WIDTH, bottom: HEIGHT };
++                let _ = AdjustWindowRectEx(&mut r, WS_CAPTION, false, style);
++                CreateWindowExW(style, class, w!("thumbnail: whole | right half"), WS_CAPTION | WS_VISIBLE, 40, 40, r.right - r.left, r.bottom - r.top, None, None, None, None)
++            };
++            let result = made.and_then(|h| picture(h, smooth_platform::util::hwnd(of)));
++            let _ = tx.send((unsafe { GetCurrentThreadId() }, result.map_err(|e| e.to_string())));
++            run_messages();
++        });
++        let (thread, result) = rx.recv().map_err(|e| e.to_string())?;
++        let viewer = Viewer { thread, join: Some(join) };
++        result.map(|()| viewer)
++    }
++}
++impl Drop for Viewer {
++    fn drop(&mut self) {
++        unsafe {
++            let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
++        }
++        if let Some(j) = self.join.take() {
++            let _ = j.join();
++        }
++    }
++}
+diff --git a/crates/platform/examples/hideprobe/main.rs b/crates/platform/examples/hideprobe/main.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..31583941873b47224965eea00c70d46be86876b1
+--- /dev/null
++++ b/crates/platform/examples/hideprobe/main.rs
+@@ -0,0 +1,443 @@
++//! Try the ways of hiding another program's window, and report what each one costs.
++//! `cargo build --release -p smooth-platform --example hideprobe`
++mod gui;
++mod shell;
++mod ways;
++
++use smooth_core::hidden::{self, Method};
++use smooth_platform::{util, wins};
++use std::io::{BufRead, Write};
++use std::os::windows::process::CommandExt;
++use std::process::{Child, Command, Stdio};
++use std::time::Duration;
++use windows::Win32::Foundation::*;
++use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
++use windows::Win32::System::Console::GetConsoleWindow;
++use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
++use windows::Win32::System::Threading::*;
++use windows::Win32::UI::HiDpi::*;
++use windows::Win32::UI::WindowsAndMessaging::*;
++
++const HELP: &str = "hideprobe [options]
++  (nothing)          try every method on a test window and on windows you pick, with questions
++  --auto             only the test window, only what can be checked without a person
++  --methods a,b      some of: dwm, shell, park, minimize, hide, clip
++  --hold <method>    hide the windows you pick and wait, so that you can kill the probe
++  --no-guard         no second process that restores after a kill
++  --restore          bring back everything the probe has hidden";
++
++/// Console and file at once; the file is written as it goes, so that nothing is lost.
++struct Report(Option<std::fs::File>);
++impl Report {
++    fn open() -> Report {
++        let file = std::fs::OpenOptions::new().create(true).append(true).open("hideprobe-report.md");
++        if let Err(e) = &file {
++            println!("The report cannot be written ({e}); it is only shown here.");
++        }
++        Report(file.ok())
++    }
++    fn say(&mut self, line: &str) {
++        println!("{line}");
++        if let Some(f) = &mut self.0 {
++            let _ = writeln!(f, "{line}");
++        }
++    }
++}
++
++fn read_line() -> String {
++    let mut s = String::new();
++    let _ = std::io::stdin().lock().read_line(&mut s);
++    s.trim().to_string()
++}
++fn ask(report: &mut Report, question: &str) {
++    print!("  {question}: ");
++    let _ = std::io::stdout().flush();
++    let answer = read_line();
++    let answer = if answer.is_empty() { "(skipped)" } else { &answer };
++    if let Some(f) = &mut report.0 {
++        let _ = writeln!(f, "  - {question}: {answer}");
++    }
++}
++fn yes(b: bool) -> &'static str {
++    if b {
++        "yes"
++    } else {
++        "NO"
++    }
++}
++fn sleep(ms: u64) {
++    std::thread::sleep(Duration::from_millis(ms));
++}
++
++/// Another copy of this program, holding nothing of ours that could keep a pipe open.
++fn spawn(args: &[&str], flags: PROCESS_CREATION_FLAGS) -> std::io::Result<Child> {
++    let exe = std::env::current_exe()?;
++    Command::new(exe).args(args).creation_flags(flags.0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
++}
++const APART: PROCESS_CREATION_FLAGS = PROCESS_CREATION_FLAGS(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0);
++
++/// Started through a process that ends at once, so that "End process tree" does not reach it.
++fn start_guard() {
++    let _ = spawn(&["--guard", &std::process::id().to_string()], APART).map(|mut c| c.wait());
++}
++/// Wait for that process to end, for whatever reason, and bring back what it had hidden.
++fn watch(pid: u32) {
++    unsafe {
++        if let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
++            WaitForSingleObject(p, INFINITE);
++            let _ = CloseHandle(p);
++        }
++    }
++    // What was asked just before the end may still be on its way.
++    sleep(500);
++    // Explorer may be down; the shell's cloak needs it.
++    for _ in 0..60 {
++        if ways::restore_all().1.is_empty() {
++            break;
++        }
++        sleep(1000);
++    }
++}
++
++#[derive(Clone)]
++struct Target {
++    hwnd: isize,
++    name: String,
++}
++
++fn describe(w: &wins::Win) -> String {
++    let title: String = w.title.chars().take(50).collect();
++    let admin = if wins::elevated(w.pid) { " [administrator]" } else { "" };
++    format!("{} \"{title}\"{admin}", util::file_stem(&w.exe))
++}
++
++/// The windows of others, without the one the probe is typed into.
++fn choose(own: &[isize]) -> Vec<Target> {
++    let list = wins::Lister::default().list();
++    let offered: Vec<&wins::Win> = list.iter().filter(|w| !own.contains(&w.hwnd) && !w.minimized && !wins::hung(w.hwnd)).collect();
++    println!("\nOpen windows (restore a minimised one first if it is missing):");
++    for (i, w) in offered.iter().enumerate() {
++        println!("  {:2}  {}", i + 1, describe(w));
++    }
++    println!("\nNumbers to try besides the test window, separated by spaces (Enter: none):");
++    read_line().split([' ', ',']).filter_map(|n| n.parse::<usize>().ok()).filter_map(|n| offered.get(n.wrapping_sub(1))).map(|w| Target { hwnd: w.hwnd, name: describe(w) }).collect()
++}
++
++/// The process that owns the test window ends with this.
++struct Trial(Child);
++impl Drop for Trial {
++    fn drop(&mut self) {
++        let _ = self.0.kill();
++        let _ = self.0.wait();
++    }
++}
++const TRIAL: &str = "hideprobe test window";
++fn open_trial() -> Option<(Trial, Target)> {
++    let child = Trial(spawn(&["--window", TRIAL], PROCESS_CREATION_FLAGS(0)).ok()?);
++    let pid = child.0.id();
++    let mut found = None;
++    ways::wait_for(Duration::from_secs(5), || {
++        found = wins::Lister::default().list().into_iter().find(|w| w.pid == pid).map(|w| w.hwnd);
++        found.is_some()
++    });
++    found.map(|hwnd| (child, Target { hwnd, name: TRIAL.into() }))
++}
++
++fn can_maximize(window: isize) -> bool {
++    unsafe { GetWindowLongW(util::hwnd(window), GWL_STYLE) as u32 & WS_MAXIMIZEBOX.0 != 0 }
++}
++fn minimized(window: isize) -> bool {
++    unsafe { IsIconic(util::hwnd(window)).as_bool() }
++}
++/// Hide, look, bring back, compare. Says whether the window was hidden.
++fn automatic(report: &mut Report, t: &Target, method: Method, maximised: bool) -> bool {
++    let how = if maximised { "maximised" } else { "as it was" };
++    let order = || wins::Lister::default().list().iter().map(|w| w.hwnd).collect::<Vec<_>>();
++    let was = ways::state(t.hwnd);
++    let before = order();
++    if let Err(e) = ways::hide(t.hwnd, method) {
++        report.say(&format!("- {how}: could not hide: {e}"));
++        return false;
++    }
++    let took = ways::wait_for(Duration::from_millis(1500), || ways::in_effect(t.hwnd, method));
++    // Some programs put themselves back.
++    sleep(700);
++    let stays = ways::in_effect(t.hwnd, method);
++    let listed = order().contains(&t.hwnd);
++    let cloak = ways::cloaked(t.hwnd);
++    let back = ways::restore(t.hwnd, method);
++    sleep(700);
++    let differences = hidden::differences(was, ways::state(t.hwnd), hidden::reordered(&before, &order(), t.hwnd));
++    report.say(&format!("- {how}: hidden {}, stayed so {} (DWM cloak value {cloak}), Smooth's window list would still have it: {}", yes(took), yes(stays), yes(listed)));
++    match back {
++        Err(e) => report.say(&format!("  - RESTORE FAILED: {e}. Run hideprobe --restore.")),
++        Ok(()) if differences.is_empty() => report.say("  - came back as it was (size, position, maximised state, z-order)"),
++        Ok(()) => report.say(&format!("  - came back, but: {}", differences.join("; "))),
++    }
++    took && stays
++}
++
++/// Hide again and leave it so while the person looks.
++fn by_hand(report: &mut Report, t: &Target, method: Method) {
++    println!("\nPress Enter to hide \"{}\" by {} again, then look around before you answer.", t.name, method.name());
++    read_line();
++    if let Err(e) = ways::hide(t.hwnd, method) {
++        report.say(&format!("  - could not hide again: {e}"));
++        return;
++    }
++    sleep(500);
++    let viewer = gui::Viewer::open(t.hwnd);
++    if let Err(e) = &viewer {
++        report.say(&format!("  - no thumbnail of the hidden window: {e}"));
++    }
++    if method == Method::Clip {
++        ask(report, "only the left half is visible? (y/n)");
++        ask(report, "can you click and type in the left half? (y/n)");
++        ask(report, "does a click where the right half was reach what is behind? (y/n)");
++        ask(report, "anything odd (shadow, corners, title bar)?");
++    } else {
++        ask(report, "gone from every screen? (y/n)");
++        ask(report, "button still on the Windows taskbar? (y/n)");
++        ask(report, "still listed in Alt+Tab? (y/n)");
++        if viewer.is_ok() {
++            ask(report, "thumbnail at the top left: live / frozen / blank?");
++        }
++        ask(report, "video or sound still going, if it has any? (y/n)");
++        ask(report, "anything else (what a click on its taskbar button did, flicker)?");
++    }
++    drop(viewer);
++    match ways::restore(t.hwnd, method) {
++        Err(e) => report.say(&format!("  - RESTORE FAILED: {e}. Run hideprobe --restore.")),
++        Ok(()) => println!("  restored"),
++    }
++}
++
++fn try_on(report: &mut Report, t: &Target, methods: &[Method], with_questions: bool) -> Vec<Method> {
++    let mut worked = vec![];
++    report.say(&format!("\n## {}", t.name));
++    for &method in methods {
++        if !wins::exists(t.hwnd) {
++            report.say("The window is gone.");
++            break;
++        }
++        report.say(&format!("\n### {}", method.name()));
++        if minimized(t.hwnd) {
++            report.say("- the window is minimised; restore it and run again");
++            continue;
++        }
++        let maximised = ways::state(t.hwnd).maximized;
++        let hid = automatic(report, t, method, maximised);
++        // Half a maximised window says nothing new.
++        if hid && method != Method::Clip && !maximised && can_maximize(t.hwnd) {
++            // Written down like the rest, so that a killed probe leaves no window big.
++            match ways::hide(t.hwnd, Method::Maximize) {
++                Ok(()) if ways::wait_for(Duration::from_millis(1500), || ways::state(t.hwnd).maximized) => {
++                    sleep(400);
++                    automatic(report, t, method, true);
++                }
++                _ => report.say("- maximised: the window would not maximise"),
++            }
++            if let Err(e) = ways::restore(t.hwnd, Method::Maximize) {
++                report.say(&format!("  - RESTORE FAILED: {e}. Run hideprobe --restore."));
++            }
++            sleep(400);
++        }
++        if hid {
++            worked.push(method);
++            if with_questions {
++                by_hand(report, t, method);
++            }
++        }
++    }
++    worked
++}
++
++/// What a copy ends with that was killed with the window hidden.
++const DIED_HIDING: u32 = 7;
++
++/// A copy that hides the window and is then ended the hard way, as `taskkill /F` would.
++fn die(method: Method, window: isize, guarded: bool) {
++    if guarded {
++        start_guard();
++        // Time for the guard to get hold of us.
++        sleep(500);
++    }
++    let hid = ways::hide(window, method).is_ok() && ways::wait_for(Duration::from_millis(1500), || ways::in_effect(window, method));
++    let _ = unsafe { TerminateProcess(GetCurrentProcess(), if hid { DIED_HIDING } else { 1 }) };
++}
++
++fn crash_tests(report: &mut Report, t: &Target, methods: &[Method]) {
++    report.say("\n## Killed while a window is hidden (test window)");
++    let window = t.hwnd.to_string();
++    for &m in methods {
++        for guarded in [true, false] {
++            let mut args = vec!["--die", m.name(), &window];
++            if !guarded {
++                args.push("--no-guard");
++            }
++            let was = ways::state(t.hwnd);
++            let Ok(mut child) = spawn(&args, PROCESS_CREATION_FLAGS(0)) else { continue };
++            if child.wait().ok().and_then(|s| s.code()) != Some(DIED_HIDING as i32) {
++                report.say(&format!("- {}: not tested, the copy could not hide the window", m.name()));
++                ways::restore_all();
++                continue;
++            }
++            if !guarded {
++                let hidden = ways::in_effect(t.hwnd, m);
++                let ran = spawn(&["--restore"], PROCESS_CREATION_FLAGS(0)).and_then(|mut c| c.wait()).is_ok();
++                report.say(&format!(
++                    "- {}: no guard: still hidden after the kill: {}, `--restore` ran: {}, back: {}",
++                    m.name(),
++                    yes(hidden),
++                    yes(ran),
++                    yes(ways::wait_for(Duration::from_secs(3), || !ways::in_effect(t.hwnd, m)))
++                ));
++            } else {
++                let back = ways::wait_for(Duration::from_secs(5), || !ways::in_effect(t.hwnd, m) && ways::recorded().is_ok_and(|r| r.is_empty()));
++                report.say(&format!("- {}: the guard brought it back: {}", m.name(), yes(back)));
++            }
++            sleep(500);
++            let after = hidden::differences(was, ways::state(t.hwnd), 0);
++            if !after.is_empty() {
++                report.say(&format!("  - but: {}", after.join("; ")));
++            }
++            // Whatever happened, do not carry it into the next round.
++            ways::restore_all();
++        }
++    }
++}
++
++/// The window this was typed into, which must stay where it is.
++fn own_windows() -> Vec<isize> {
++    vec![wins::foreground(), util::id(unsafe { GetConsoleWindow() })]
++}
++
++fn header(report: &mut Report) {
++    let version = |name| util::reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", name).unwrap_or_default();
++    report.say("# hideprobe");
++    report.say(&format!(
++        "Windows build {} ({}), probe runs as administrator: {}",
++        version("CurrentBuildNumber"),
++        version("DisplayVersion"),
++        if wins::elevated(std::process::id()) { "yes" } else { "no" }
++    ));
++    for m in util::monitors() {
++        report.say(&format!("Screen {}x{} at {},{}, scale {}{}", m.w, m.h, m.x, m.y, m.scale, if m.primary { ", primary" } else { "" }));
++    }
++}
++
++struct Options {
++    methods: Vec<Method>,
++    auto: bool,
++    guarded: bool,
++    hold: Option<Method>,
++}
++
++fn options(args: &[String]) -> Result<Options, String> {
++    let mut o = Options { methods: Method::ALL.to_vec(), auto: false, guarded: true, hold: None };
++    let mut args = args.iter();
++    let method = |s: &str| Method::parse(s.trim()).ok_or(format!("unknown method: {s}"));
++    while let Some(a) = args.next() {
++        match a.as_str() {
++            "--auto" => o.auto = true,
++            "--no-guard" => o.guarded = false,
++            "--methods" => o.methods = args.next().map_or("", |s| s).split(',').map(method).collect::<Result<_, _>>()?,
++            "--hold" => o.hold = Some(method(args.next().map_or("", |s| s))?),
++            other => return Err(format!("unknown option: {other}")),
++        }
++    }
++    Ok(o)
++}
++
++fn run(o: Options) {
++    let own = own_windows();
++    // What an earlier run could not bring back comes first.
++    let (_, stuck) = ways::restore_all();
++    for s in stuck {
++        println!("Still hidden from an earlier run: {s}");
++    }
++    if o.guarded {
++        start_guard();
++    }
++    if let Some(method) = o.hold {
++        for t in choose(&own) {
++            match ways::hide(t.hwnd, method) {
++                Ok(()) => println!("hidden: {}", t.name),
++                Err(e) => println!("could not hide {}: {e}", t.name),
++            }
++        }
++        println!("\nProcess id {}. Now end it (taskkill /F /PID {0}), or press Enter to restore.", std::process::id());
++        read_line();
++        let (n, bad) = ways::restore_all();
++        println!("restored {n}, failed {}", bad.len());
++        return;
++    }
++    let mut report = Report::open();
++    header(&mut report);
++    let Some((_trial, test)) = open_trial() else {
++        report.say("The test window did not open.");
++        return;
++    };
++    let mut targets = vec![test.clone()];
++    if !o.auto {
++        targets.extend(choose(&own));
++    }
++    let mut on_test = vec![];
++    for (i, t) in targets.iter().enumerate() {
++        let worked = try_on(&mut report, t, &o.methods, !o.auto);
++        if i == 0 {
++            on_test = worked;
++        }
++    }
++    if wins::exists(test.hwnd) {
++        crash_tests(&mut report, &test, &on_test);
++    }
++    let (_, bad) = ways::restore_all();
++    for b in &bad {
++        report.say(&format!("NOT RESTORED: {b}"));
++    }
++    report.say("\nEnd of report.");
++    println!("\nThe report is in hideprobe-report.md.");
++    if !o.auto {
++        println!("Press Enter to close.");
++        read_line();
++    }
++}
++
++fn main() {
++    // Or places and sizes of windows would be told to us scaled.
++    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
++    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
++    match arg(0) {
++        "--window" => gui::trial_window(arg(1)),
++        "--guard" => {
++            let _ = spawn(&["--watch", arg(1)], APART);
++        }
++        "--watch" => watch(arg(1).parse().unwrap_or(0)),
++        "--die" => {
++            if let (Some(m), Ok(window)) = (Method::parse(arg(1)), arg(2).parse()) {
++                die(m, window, arg(3) != "--no-guard");
++            }
++        }
++        "--restore" => {
++            let (n, bad) = ways::restore_all();
++            println!("restored {n}, failed {}", bad.len());
++            for b in &bad {
++                println!("{b}");
++            }
++            if !bad.is_empty() {
++                std::process::exit(1);
++            }
++        }
++        "--help" | "-h" | "/?" => println!("{HELP}"),
++        _ => match options(&args) {
++            Ok(o) => run(o),
++            Err(e) => {
++                eprintln!("{e}\n{HELP}");
++                std::process::exit(2);
++            }
++        },
++    }
++}
+diff --git a/crates/platform/examples/hideprobe/shell.rs b/crates/platform/examples/hideprobe/shell.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f797166def1c2dfaa2d2e397f819db838463926
+--- /dev/null
++++ b/crates/platform/examples/hideprobe/shell.rs
+@@ -0,0 +1,60 @@
++//! The cloak of the shell, the one virtual desktops use. None of this is documented: the ids and
++//! the places in the tables are the ones GlazeWM (GPL-3.0) and VirtualDesktopAccessor (MIT) use.
++//! A Windows update may change them.
++use std::ffi::c_void;
++use windows::core::{IUnknown, Interface, GUID, HRESULT};
++use windows::Win32::Foundation::HWND;
++use windows::Win32::System::Com::{CoCreateInstance, IServiceProvider, CLSCTX_ALL};
++
++const IMMERSIVE_SHELL: GUID = GUID::from_u128(0xc2f03a33_21f5_47fa_b4bb_156362a2f239);
++/// `IApplicationViewCollection`.
++const VIEWS: GUID = GUID::from_u128(0x1841c6d7_4f9d_42c0_af41_8747538f10e5);
++/// `IApplicationView`.
++const VIEW: GUID = GUID::from_u128(0x372e1d3b_38d3_42e4_a15b_8ab2b178f513);
++
++// Places in the tables; the first three are those of `IUnknown`.
++const QUERY_SERVICE: usize = 3;
++const GET_VIEW_FOR_HWND: usize = 6;
++const SET_CLOAK: usize = 12;
++
++type QueryService = unsafe extern "system" fn(*mut c_void, *const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
++type GetViewForHwnd = unsafe extern "system" fn(*mut c_void, HWND, *mut *mut c_void) -> HRESULT;
++type SetCloak = unsafe extern "system" fn(*mut c_void, u32, i32) -> HRESULT;
++
++/// The function at place `n` of an object's table.
++///
++/// # Safety
++/// `this` must be a COM object with more than `n` functions, and `F` the type of that one.
++unsafe fn slot<F: Copy>(this: *mut c_void, n: usize) -> F {
++    unsafe {
++        let table = *(this as *const *const *const c_void);
++        std::mem::transmute_copy(&*table.add(n))
++    }
++}
++
++/// Take what a call has given out, so that it is released.
++unsafe fn owned(what: &str, hr: HRESULT, p: *mut c_void) -> Result<IUnknown, String> {
++    if hr.is_err() || p.is_null() {
++        return Err(format!("{what}: {:#010x}", hr.0 as u32));
++    }
++    Ok(unsafe { IUnknown::from_raw(p) })
++}
++
++/// Connects anew every time, so that a restarted Explorer does not matter.
++pub fn cloak(window: HWND, on: bool) -> Result<(), String> {
++    unsafe {
++        let shell: IServiceProvider = CoCreateInstance(&IMMERSIVE_SHELL, None, CLSCTX_ALL).map_err(|e| format!("immersive shell: {e}"))?;
++        let mut p = std::ptr::null_mut();
++        let hr = slot::<QueryService>(shell.as_raw(), QUERY_SERVICE)(shell.as_raw(), &VIEWS, &VIEWS, &mut p);
++        let views = owned("view collection", hr, p)?;
++        let mut p = std::ptr::null_mut();
++        let hr = slot::<GetViewForHwnd>(views.as_raw(), GET_VIEW_FOR_HWND)(views.as_raw(), window, &mut p);
++        let found = owned("view of the window", hr, p)?;
++        // Before a place in its table is trusted, ask whether it still is what that place belongs to.
++        let mut p = std::ptr::null_mut();
++        let hr = found.query(&VIEW, &mut p);
++        let view = owned("IApplicationView has changed", hr, p)?;
++        let flag = if on { 2 } else { 0 };
++        slot::<SetCloak>(view.as_raw(), SET_CLOAK)(view.as_raw(), 1, flag).ok().map_err(|e| format!("SetCloak: {e}"))
++    }
++}
+diff --git a/crates/platform/examples/hideprobe/ways.rs b/crates/platform/examples/hideprobe/ways.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d648c2e68a464f368cbf49f6ee16d1c6aadcb08
+--- /dev/null
++++ b/crates/platform/examples/hideprobe/ways.rs
+@@ -0,0 +1,334 @@
++//! The ways of hiding a window, and the record that brings it back.
++use crate::shell;
++use smooth_core::hidden::{self, Edges, Entry, Identity, Method, State};
++use smooth_platform::{util, wins};
++use std::path::PathBuf;
++use std::time::{Duration, Instant};
++use windows::core::{w, BOOL};
++use windows::Win32::Foundation::*;
++use windows::Win32::Graphics::Dwm::*;
++use windows::Win32::Graphics::Gdi::*;
++use windows::Win32::System::Threading::*;
++use windows::Win32::UI::WindowsAndMessaging::*;
++
++pub fn journal() -> PathBuf {
++    util::data_dir().join("hideprobe-hidden.jsonl")
++}
++/// Only a record that is not there counts as empty. One that cannot be read must not be written
++/// over, or what it holds would stay hidden.
++pub fn recorded() -> Result<Vec<Entry>, String> {
++    match std::fs::read_to_string(journal()) {
++        Ok(t) => Ok(hidden::read(&t)),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
++        Err(e) => Err(format!("{}: {e}", journal().display())),
++    }
++}
++fn keep(entries: &[Entry]) -> Result<(), String> {
++    let r = if entries.is_empty() {
++        match std::fs::remove_file(journal()) {
++            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
++            _ => Ok(()),
++        }
++    } else {
++        smooth_core::store::write_atomic(&journal(), hidden::write(entries).as_bytes())
++    };
++    r.map_err(|e| format!("{}: {e}", journal().display()))
++}
++
++/// The probe, its guards and `--restore` share the record; one at a time changes it.
++fn change(f: impl FnOnce(&mut Vec<Entry>)) -> Result<(), String> {
++    unsafe {
++        let lock = CreateMutexW(None, false, w!("Local\\hideprobe-record")).map_err(|e| e.to_string())?;
++        // One that was left by a killed process is ours as well.
++        let got = WaitForSingleObject(lock, 5000);
++        let r = if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED {
++            let r = recorded().and_then(|mut all| {
++                f(&mut all);
++                keep(&all)
++            });
++            let _ = ReleaseMutex(lock);
++            r
++        } else {
++            Err("the record is in use".into())
++        };
++        let _ = CloseHandle(lock);
++        r
++    }
++}
++
++fn class(h: HWND) -> String {
++    let mut b = [0u16; 128];
++    let n = unsafe { GetClassNameW(h, &mut b) };
++    String::from_utf16_lossy(&b[..n.max(0) as usize])
++}
++fn started(pid: u32) -> u64 {
++    unsafe {
++        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
++        let (mut a, mut b, mut c, mut d) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
++        let ok = GetProcessTimes(p, &mut a, &mut b, &mut c, &mut d).is_ok();
++        let _ = CloseHandle(p);
++        if ok {
++            (a.dwHighDateTime as u64) << 32 | a.dwLowDateTime as u64
++        } else {
++            0
++        }
++    }
++}
++pub fn identity(window: isize) -> Option<Identity> {
++    if !wins::exists(window) {
++        return None;
++    }
++    let h = util::hwnd(window);
++    let pid = wins::pid(h);
++    Some(Identity { hwnd: window, pid, started: started(pid), class: class(h) })
++}
++
++fn edges(r: RECT) -> Edges {
++    [r.left, r.top, r.right, r.bottom]
++}
++fn rect_of(h: HWND) -> Edges {
++    let mut r = RECT::default();
++    let _ = unsafe { GetWindowRect(h, &mut r) };
++    edges(r)
++}
++pub fn screens() -> Vec<Edges> {
++    util::monitors().iter().map(|m| [m.x, m.y, m.x + m.w, m.y + m.h]).collect()
++}
++pub fn state(window: isize) -> State {
++    let h = util::hwnd(window);
++    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
++    unsafe {
++        let _ = GetWindowPlacement(h, &mut p);
++        let minimized = IsIconic(h).as_bool();
++        let maximized = IsZoomed(h).as_bool() || minimized && p.flags.contains(WPF_RESTORETOMAXIMIZED);
++        State { rect: rect_of(h), normal: edges(p.rcNormalPosition), maximized, minimized }
++    }
++}
++/// What Windows says about its cloak: 1 by the app, 2 by the shell, 4 inherited, 0 none.
++pub fn cloaked(window: isize) -> u32 {
++    let mut v = 0u32;
++    unsafe {
++        let _ = DwmGetWindowAttribute(util::hwnd(window), DWMWA_CLOAKED, &mut v as *mut _ as _, 4);
++    }
++    v
++}
++fn has_region(h: HWND) -> bool {
++    let mut r = RECT::default();
++    unsafe { GetWindowRgnBox(h, &mut r) != GDI_REGION_TYPE(0) }
++}
++
++/// Is what was asked for in effect?
++pub fn in_effect(window: isize, method: Method) -> bool {
++    let h = util::hwnd(window);
++    match method {
++        Method::Dwm | Method::Shell => cloaked(window) != 0,
++        Method::Park => hidden::off_screen(rect_of(h), &screens()),
++        Method::Minimize => unsafe { IsIconic(h).as_bool() },
++        Method::Hide => unsafe { !IsWindowVisible(h).as_bool() },
++        Method::Clip => has_region(h),
++        Method::Maximize => unsafe { IsZoomed(h).as_bool() },
++    }
++}
++/// Most of these calls only ask; give the other program time to do it.
++pub fn wait_for(time: Duration, mut done: impl FnMut() -> bool) -> bool {
++    let since = Instant::now();
++    loop {
++        if done() {
++            return true;
++        }
++        if since.elapsed() >= time {
++            return false;
++        }
++        std::thread::sleep(Duration::from_millis(30));
++    }
++}
++const PATIENCE: Duration = Duration::from_millis(1500);
++
++fn cloak_dwm(h: HWND, on: bool) -> Result<(), String> {
++    let v = BOOL::from(on);
++    unsafe { DwmSetWindowAttribute(h, DWMWA_CLOAK, &v as *const _ as _, size_of::<BOOL>() as u32) }.map_err(|e| format!("DwmSetWindowAttribute: {e}"))
++}
++/// `ShowWindowAsync` only says no when it could not even ask.
++fn show(h: HWND, how: SHOW_WINDOW_CMD) -> Result<(), String> {
++    if unsafe { ShowWindowAsync(h, how) }.as_bool() {
++        Ok(())
++    } else {
++        Err(format!("ShowWindowAsync: {}", windows::core::Error::from_thread()))
++    }
++}
++fn move_window(h: HWND, x: i32, y: i32, size: Option<(i32, i32)>) -> Result<(), String> {
++    let (w, ht) = size.unwrap_or((0, 0));
++    let keep_size = if size.is_none() { SWP_NOSIZE } else { SET_WINDOW_POS_FLAGS(0) };
++    unsafe { SetWindowPos(h, None, x, y, w, ht, keep_size | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) }.map_err(|e| format!("SetWindowPos: {e}"))
++}
++
++fn apply(window: isize, method: Method) -> Result<(), String> {
++    let h = util::hwnd(window);
++    match method {
++        Method::Dwm => cloak_dwm(h, true),
++        Method::Shell => shell::cloak(h, true),
++        Method::Park => {
++            let (x, y) = hidden::park_at(&screens(), rect_of(h)[0]);
++            move_window(h, x, y, None)
++        }
++        Method::Minimize => {
++            wins::minimize(window);
++            Ok(())
++        }
++        Method::Hide => show(h, SW_HIDE),
++        Method::Clip => unsafe {
++            let r = rect_of(h);
++            let region = CreateRectRgn(0, 0, (r[2] - r[0]) / 2, r[3] - r[1]);
++            // Windows owns the region once it has taken it.
++            if SetWindowRgn(h, Some(region), true) == 0 {
++                let _ = DeleteObject(region.into());
++                return Err(format!("SetWindowRgn: {}", windows::core::Error::from_thread()));
++            }
++            Ok(())
++        },
++        Method::Maximize => show(h, SW_MAXIMIZE),
++    }
++}
++
++/// Write the window down, then hide it. Nothing is touched if it cannot be written down.
++pub fn hide(window: isize, method: Method) -> Result<(), String> {
++    let who = identity(window).ok_or("the window is gone")?;
++    if wins::hung(window) {
++        return Err("the window does not answer; left alone".into());
++    }
++    // What is so already is not ours to undo later: a shape the program gave itself, above all.
++    if in_effect(window, method) {
++        return Err(match method {
++            Method::Clip => "the window has a shape of its own; left alone".into(),
++            _ => "the window is like this already; left alone".into(),
++        });
++    }
++    let entry = Entry { who, was: state(window), method };
++    change(|all| hidden::add(all, entry))?;
++    let r = apply(window, method);
++    if r.is_err() && !in_effect(window, method) {
++        forget(window, method)?;
++    }
++    r
++}
++
++fn forget(window: isize, method: Method) -> Result<(), String> {
++    change(|all| all.retain(|e| !(e.who.hwnd == window && e.method == method)))
++}
++
++fn set_normal_place(h: HWND, was: State) -> Result<(), String> {
++    let [left, top, right, bottom] = was.normal;
++    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
++    unsafe { GetWindowPlacement(h, &mut p) }.map_err(|e| format!("GetWindowPlacement: {e}"))?;
++    p.flags = WPF_ASYNCWINDOWPLACEMENT;
++    if was.maximized {
++        p.flags |= WPF_RESTORETOMAXIMIZED;
++    }
++    p.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
++    p.rcNormalPosition = RECT { left, top, right, bottom };
++    unsafe { SetWindowPlacement(h, &p) }.map_err(|e| format!("SetWindowPlacement: {e}"))
++}
++
++/// Where it goes back to. The screen it was on may be gone by now.
++fn home(was: Edges) -> Edges {
++    let screens = screens();
++    if !hidden::off_screen(was, &screens) {
++        return was;
++    }
++    let first = screens.first().copied().unwrap_or_default();
++    let (x, y) = (first[0] + 60, first[1] + 60);
++    [x, y, x + was[2] - was[0], y + was[3] - was[1]]
++}
++
++fn put(h: HWND, r: Edges) -> Result<(), String> {
++    let size = Some((r[2] - r[0], r[3] - r[1]));
++    // Told twice: on a screen with another scale it changes its size by itself.
++    move_window(h, r[0], r[1], size)?;
++    move_window(h, r[0], r[1], size)
++}
++
++/// Undo one entry. Where asking twice does no harm, it asks even if nothing seems to have
++/// happened: the request to hide may still be on its way, and this one gets there after it.
++fn undo(e: &Entry) -> Result<(), String> {
++    let (window, h) = (e.who.hwnd, util::hwnd(e.who.hwnd));
++    let iconic = || unsafe { IsIconic(h).as_bool() };
++    match e.method {
++        Method::Dwm if cloaked(window) != 0 => cloak_dwm(h, false),
++        Method::Shell if cloaked(window) != 0 => shell::cloak(h, false),
++        // Minimised while it was parked: moving it would only move its icon.
++        Method::Park if iconic() => set_normal_place(h, e.was),
++        Method::Park => put(h, home(e.was.rect)),
++        Method::Minimize => {
++            // Not asked blindly, since that would make a maximised window small.
++            if wait_for(Duration::from_millis(500), iconic) && show(h, SW_RESTORE).is_err() {
++                // A program that runs as administrator only lets itself be switched to.
++                wins::activate(window);
++            }
++            Ok(())
++        }
++        Method::Hide => show(h, SW_SHOWNA),
++        Method::Clip if has_region(h) => {
++            if unsafe { SetWindowRgn(h, None, true) } == 0 {
++                return Err(format!("SetWindowRgn: {}", windows::core::Error::from_thread()));
++            }
++            Ok(())
++        }
++        Method::Maximize if !e.was.maximized => {
++            show(h, SW_RESTORE)?;
++            wait_for(PATIENCE, || !in_effect(window, Method::Maximize));
++            // A snapped window was somewhere else than the place Windows restores it to.
++            put(h, home(e.was.rect))
++        }
++        _ => Ok(()),
++    }
++}
++
++/// Bring one entry back and check. It stays in the record until it is back or its window is gone.
++fn restore_entry(e: &Entry) -> Result<(), String> {
++    let window = e.who.hwnd;
++    if identity(window).as_ref() != Some(&e.who) {
++        return forget(window, e.method);
++    }
++    // Some of these calls wait for the other program; a hung one must not stop the rest.
++    if wins::hung(window) {
++        return Err("the window does not answer".into());
++    }
++    let h = util::hwnd(window);
++    let back = || match e.method {
++        Method::Park if unsafe { IsIconic(h).as_bool() } => state(window).normal == e.was.normal,
++        Method::Park => !hidden::off_screen(rect_of(h), &screens()),
++        Method::Maximize if e.was.maximized => true,
++        m => !in_effect(window, m),
++    };
++    // Asked a second time if need be: under wine, the first request to make a window small again
++    // is ignored when it was hidden while it was big.
++    for _ in 0..2 {
++        undo(e)?;
++        if wait_for(PATIENCE, back) {
++            return forget(window, e.method);
++        }
++    }
++    Err("asked, but it did not come back".into())
++}
++pub fn restore(window: isize, method: Method) -> Result<(), String> {
++    match recorded()?.iter().find(|e| e.who.hwnd == window && e.method == method) {
++        Some(e) => restore_entry(e),
++        None => Ok(()),
++    }
++}
++/// Everything in the record, the newest first. Gives back how many came back and what did not.
++pub fn restore_all() -> (usize, Vec<String>) {
++    let mut ok = 0;
++    let mut bad = vec![];
++    let all = match recorded() {
++        Ok(all) => all,
++        Err(why) => return (0, vec![why]),
++    };
++    for e in all.iter().rev() {
++        match restore_entry(e) {
++            Ok(()) => ok += 1,
++            Err(why) => bad.push(format!("window {:#x} ({}, {}): {why}", e.who.hwnd, e.who.class, e.method.name())),
++        }
++    }
++    (ok, bad)
++}

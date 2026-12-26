@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 17:47:26 +0700
+Subject: [PATCH 3/4] Keep a record of hidden windows in core
+
+What was hidden has to come back even if the program is killed, so it is
+written down first: which window, how it was, and how it was hidden.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01N5QBrsjEqD3vJbaAFQWPrF
+---
+ crates/core/src/hidden.rs | 196 ++++++++++++++++++++++++++++++++++++++
+ crates/core/src/lib.rs    |   1 +
+ 2 files changed, 197 insertions(+)
+ create mode 100644 crates/core/src/hidden.rs
+
+diff --git a/crates/core/src/hidden.rs b/crates/core/src/hidden.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..faccf8e815e1f9d2f5fb02df687f542d6369734a
+--- /dev/null
++++ b/crates/core/src/hidden.rs
+@@ -0,0 +1,196 @@
++//! What was hidden, written down before it is, so that it can always be brought back.
++//!
++//! One line of JSON for each window. A line that cannot be read is skipped, so that one bad
++//! line does not leave the other windows hidden.
++use serde::{Deserialize, Serialize};
++
++/// How a window was taken out of sight.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum Method {
++    /// `DwmSetWindowAttribute(DWMWA_CLOAK)`.
++    Dwm,
++    /// The cloak of the shell, the one virtual desktops use.
++    Shell,
++    /// Moved beyond every screen.
++    Park,
++    Minimize,
++    /// `SW_HIDE`.
++    Hide,
++    /// Only the left half is left to be seen.
++    Clip,
++    /// Not a way of hiding: a window the probe made big for a test, to be made small again.
++    Maximize,
++}
++impl Method {
++    pub const ALL: [Method; 6] = [Method::Dwm, Method::Shell, Method::Park, Method::Minimize, Method::Hide, Method::Clip];
++    pub fn name(self) -> &'static str {
++        match self {
++            Method::Dwm => "dwm",
++            Method::Shell => "shell",
++            Method::Park => "park",
++            Method::Minimize => "minimize",
++            Method::Hide => "hide",
++            Method::Clip => "clip",
++            Method::Maximize => "maximize",
++        }
++    }
++    pub fn parse(s: &str) -> Option<Method> {
++        Method::ALL.into_iter().find(|m| m.name() == s)
++    }
++}
++
++/// Left, top, right, bottom.
++pub type Edges = [i32; 4];
++
++/// Which window it is. Windows gives a handle out again once its window is gone, so the handle
++/// alone does not say.
++#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Identity {
++    pub hwnd: isize,
++    pub pid: u32,
++    /// When the process started, so that a reused process id is not taken for the old one.
++    pub started: u64,
++    pub class: String,
++}
++
++/// Where and how a window was.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++pub struct State {
++    pub rect: Edges,
++    /// Its place when neither maximised nor minimised.
++    pub normal: Edges,
++    pub maximized: bool,
++    pub minimized: bool,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Entry {
++    pub who: Identity,
++    pub was: State,
++    pub method: Method,
++}
++
++pub fn read(text: &str) -> Vec<Entry> {
++    text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
++}
++pub fn write(entries: &[Entry]) -> String {
++    entries.iter().filter_map(|e| serde_json::to_string(e).ok()).map(|l| l + "\n").collect()
++}
++/// Add a window. One that is there already keeps the state from before it was first touched.
++pub fn add(entries: &mut Vec<Entry>, new: Entry) {
++    if !entries.iter().any(|e| e.who == new.who && e.method == new.method) {
++        entries.push(new);
++    }
++}
++
++/// What did not come back as it was. `reordered` is how many other windows are now on the other
++/// side of it, in front instead of behind or behind instead of in front.
++pub fn differences(was: State, is: State, reordered: usize) -> Vec<String> {
++    let mut out = vec![];
++    if was.minimized != is.minimized {
++        out.push(format!("minimized: {} -> {}", was.minimized, is.minimized));
++    }
++    if was.maximized != is.maximized {
++        out.push(format!("maximised: {} -> {}", was.maximized, is.maximized));
++    }
++    let size = |e: Edges| (e[2] - e[0], e[3] - e[1]);
++    let at = |e: Edges| (e[0], e[1]);
++    if size(was.rect) != size(is.rect) {
++        out.push(format!("size: {:?} -> {:?}", size(was.rect), size(is.rect)));
++    }
++    if at(was.rect) != at(is.rect) {
++        out.push(format!("position: {:?} -> {:?}", at(was.rect), at(is.rect)));
++    }
++    if was.normal != is.normal {
++        out.push(format!("restore rectangle: {:?} -> {:?}", was.normal, is.normal));
++    }
++    if reordered > 0 {
++        out.push(format!("z-order: changed against {reordered} other window(s)"));
++    }
++    out
++}
++
++/// Does nothing of `rect` lie on any of the screens?
++pub fn off_screen(rect: Edges, screens: &[Edges]) -> bool {
++    screens.iter().all(|s| rect[2] <= s[0] || rect[0] >= s[2] || rect[3] <= s[1] || rect[1] >= s[3])
++}
++/// How many of `others` are on the other side of `window` now. Both lists go front to back.
++pub fn reordered(before: &[isize], after: &[isize], window: isize) -> usize {
++    let place = |list: &[isize], w: isize| list.iter().position(|x| *x == w);
++    let (Some(was), Some(is)) = (place(before, window), place(after, window)) else { return 0 };
++    before.iter().enumerate().filter(|(i, w)| **w != window && place(after, **w).is_some_and(|j| (*i < was) != (j < is))).count()
++}
++
++/// A place where no screen is: below them all. `x` stays, so that the nearest screen, which
++/// decides the scale of the window, is as likely as possible the one it was on.
++pub fn park_at(screens: &[Edges], x: i32) -> (i32, i32) {
++    let bottom = screens.iter().map(|s| s[3]).max().unwrap_or(0);
++    (x, bottom + 2000)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn entry(hwnd: isize, method: Method) -> Entry {
++        let who = Identity { hwnd, pid: 7, started: 9, class: "Notepad".into() };
++        let was = State { rect: [1, 2, 3, 4], normal: [1, 2, 3, 4], ..Default::default() };
++        Entry { who, was, method }
++    }
++
++    #[test]
++    fn what_is_written_is_read_again() {
++        let all = vec![entry(1, Method::Shell), entry(2, Method::Park)];
++        assert_eq!(read(&write(&all)), all);
++    }
++    #[test]
++    fn a_bad_line_does_not_take_the_others_with_it() {
++        let text = format!("{}nonsense\n{{\"who\":1}}\n{}", write(&[entry(1, Method::Hide)]), write(&[entry(2, Method::Dwm)]));
++        assert_eq!(read(&text), vec![entry(1, Method::Hide), entry(2, Method::Dwm)]);
++    }
++    #[test]
++    fn the_first_state_of_a_window_is_kept() {
++        let mut all = vec![];
++        add(&mut all, entry(1, Method::Park));
++        let mut later = entry(1, Method::Park);
++        later.was.rect = [9000, 9000, 9002, 9002];
++        add(&mut all, later);
++        assert_eq!(all, vec![entry(1, Method::Park)]);
++    }
++    #[test]
++    fn methods_go_by_their_names() {
++        for m in Method::ALL {
++            assert_eq!(Method::parse(m.name()), Some(m));
++        }
++        assert_eq!(Method::parse("cloak"), None);
++    }
++    #[test]
++    fn differences_name_what_changed() {
++        let was = State { rect: [0, 0, 100, 100], normal: [0, 0, 100, 100], maximized: false, minimized: false };
++        assert!(differences(was, was, 0).is_empty());
++        let is = State { rect: [5, 0, 105, 100], ..was };
++        assert_eq!(differences(was, is, 0), ["position: (0, 0) -> (5, 0)"]);
++        let is = State { maximized: true, ..was };
++        assert_eq!(differences(was, is, 1).len(), 2);
++    }
++    #[test]
++    fn a_window_that_changed_sides_is_counted() {
++        assert_eq!(reordered(&[1, 2, 3], &[1, 2, 3], 2), 0);
++        assert_eq!(reordered(&[1, 2, 3], &[2, 1, 3], 2), 1);
++        // Windows that came or went in the meantime do not count.
++        assert_eq!(reordered(&[1, 2, 3], &[9, 2, 3], 2), 0);
++    }
++    #[test]
++    fn parked_windows_are_on_no_screen() {
++        // Two screens side by side, the second one lower.
++        let screens = [[0, 0, 1920, 1080], [1920, 300, 3840, 1380]];
++        let (x, y) = park_at(&screens, 100);
++        assert!(off_screen([x, y, x + 800, y + 600], &screens));
++        assert!(!off_screen([1900, 0, 2700, 600], &screens));
++        // Past the edge of one screen is on the next.
++        assert!(!off_screen([1920, 400, 2000, 500], &screens));
++        // Touching is not being on it.
++        assert!(off_screen([3840, 0, 4000, 500], &screens));
++    }
++}
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 36ee30a9013c841ec97bd96400ae0530028cbaa5..0ba9df9a58b0b115f8ac04b91e0c166599df7d05 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -6,6 +6,7 @@ pub mod config;
+ pub mod date;
+ pub mod edit;
+ pub mod feeds;
++pub mod hidden;
+ pub mod i18n;
+ pub mod ics;
+ pub mod layout;
