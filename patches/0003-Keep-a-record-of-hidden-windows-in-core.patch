@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 26 Dec 2026 17:47:26 +0700
-Subject: [PATCH 3/4] Keep a record of hidden windows in core
+Subject: [PATCH 3/7] Keep a record of hidden windows in core
 
 What was hidden has to come back even if the program is killed, so it is
 written down first: which window, how it was, and how it was hidden.

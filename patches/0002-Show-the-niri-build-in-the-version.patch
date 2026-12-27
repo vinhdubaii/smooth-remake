@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 26 Dec 2026 12:20:28 +0700
-Subject: [PATCH 2/4] Show the niri build in the version
+Subject: [PATCH 2/7] Show the niri build in the version
 
 Set by SMOOTH_BUILD at build time. The plain version number stays what is
 compared and remembered.

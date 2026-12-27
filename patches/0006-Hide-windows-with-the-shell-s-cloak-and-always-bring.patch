@@ -1,0 +1,523 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 18:28:46 +0700
+Subject: [PATCH 6/7] Hide windows with the shell's cloak, and always bring
+ them back
+
+A window is written down before it is hidden. The guard, --restore and the
+next start restore from that record. Where the cloak does not work, the
+window is parked beyond every screen. The probe now uses the same cloak code.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EFEvDwEGrFNFA8ct8DfG76
+---
+ crates/platform/examples/hideprobe/main.rs    |   2 +-
+ crates/platform/src/hide.rs                   | 327 ++++++++++++++++++
+ crates/platform/src/lib.rs                    |   2 +
+ .../hideprobe/shell.rs => src/shellcloak.rs}  |   0
+ crates/shell/src/guard.rs                     |  15 +-
+ crates/shell/src/install.rs                   |   4 +-
+ crates/shell/src/main.rs                      |  13 +-
+ 7 files changed, 352 insertions(+), 11 deletions(-)
+ create mode 100644 crates/platform/src/hide.rs
+ rename crates/platform/{examples/hideprobe/shell.rs => src/shellcloak.rs} (100%)
+
+diff --git a/crates/platform/examples/hideprobe/main.rs b/crates/platform/examples/hideprobe/main.rs
+index 31583941873b47224965eea00c70d46be86876b1..cd3ef43934c72e27d6bf0855817948bca749f60f 100644
+--- a/crates/platform/examples/hideprobe/main.rs
++++ b/crates/platform/examples/hideprobe/main.rs
+@@ -1,7 +1,7 @@
+ //! Try the ways of hiding another program's window, and report what each one costs.
+ //! `cargo build --release -p smooth-platform --example hideprobe`
+ mod gui;
+-mod shell;
++use smooth_platform::shellcloak as shell;
+ mod ways;
+ 
+ use smooth_core::hidden::{self, Method};
+diff --git a/crates/platform/src/hide.rs b/crates/platform/src/hide.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb6eb3900e08d9503c98db0cae70097b22f6f489
+--- /dev/null
++++ b/crates/platform/src/hide.rs
+@@ -0,0 +1,327 @@
++//! Taking windows of other programs out of sight, and always being able to bring them back.
++//!
++//! A window is written to a file before it is hidden. As long as it is in there it is ours to
++//! restore: by the program itself, by the guard process, by `--restore` or on the next start.
++//! The cloak of the shell is used; where that does not work, the window is parked beyond every
++//! screen instead. Elevated windows are never given to this.
++use crate::util::{self, hwnd};
++use crate::{shellcloak, wins};
++use smooth_core::hidden::{self, Edges, Entry, Identity, Method, State};
++use std::cell::OnceCell;
++use std::path::PathBuf;
++use std::time::{Duration, Instant};
++use windows::core::HSTRING;
++use windows::Win32::Foundation::*;
++use windows::Win32::Graphics::Dwm::*;
++use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
++use windows::Win32::System::Threading::*;
++use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
++use windows::Win32::UI::WindowsAndMessaging::*;
++
++fn journal() -> PathBuf {
++    util::data_dir().join("wm-hidden.jsonl")
++}
++/// Only a record that is not there counts as empty. One that cannot be read must not be written
++/// over, or what it holds would stay hidden.
++fn recorded() -> Result<Vec<Entry>, String> {
++    match std::fs::read_to_string(journal()) {
++        Ok(t) => Ok(hidden::read(&t)),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
++        Err(e) => Err(format!("{}: {e}", journal().display())),
++    }
++}
++fn keep(entries: &[Entry]) -> Result<(), String> {
++    let r = if entries.is_empty() {
++        match std::fs::remove_file(journal()) {
++            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
++            _ => Ok(()),
++        }
++    } else {
++        smooth_core::store::write_atomic(&journal(), hidden::write(entries).as_bytes())
++    };
++    r.map_err(|e| format!("{}: {e}", journal().display()))
++}
++/// The program, its guard, `--restore` and the threads of each take turns: from writing a window
++/// down to hiding it, and from showing it to striking it off, nobody else may step in. The same
++/// thread may take its turn twice.
++fn alone<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
++    let id = util::data_dir().to_string_lossy().to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
++    unsafe {
++        let lock = CreateMutexW(None, false, &HSTRING::from(format!("Local\\SmoothHidden-{id:016x}"))).map_err(|e| e.to_string())?;
++        let since = Instant::now();
++        let got = loop {
++            let got = WaitForSingleObject(lock, 5);
++            if got != WAIT_TIMEOUT || since.elapsed() > Duration::from_secs(5) {
++                break got;
++            }
++            // Whoever has the turn may be waiting for Explorer, and Explorer for one of our
++            // windows. This lets them answer.
++            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
++        };
++        // One that was left by a killed process is ours as well.
++        let r = if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED {
++            let r = f();
++            let _ = ReleaseMutex(lock);
++            r
++        } else {
++            Err("the record is in use".into())
++        };
++        let _ = CloseHandle(lock);
++        r
++    }
++}
++fn change(f: impl FnOnce(&mut Vec<Entry>)) -> Result<(), String> {
++    alone(|| {
++        let mut all = recorded()?;
++        f(&mut all);
++        keep(&all)
++    })
++}
++
++fn class(h: HWND) -> String {
++    let mut b = [0u16; 128];
++    let n = unsafe { GetClassNameW(h, &mut b) };
++    String::from_utf16_lossy(&b[..n.max(0) as usize])
++}
++fn started(pid: u32) -> u64 {
++    unsafe {
++        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
++        let (mut a, mut b, mut c, mut d) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
++        let ok = GetProcessTimes(p, &mut a, &mut b, &mut c, &mut d).is_ok();
++        let _ = CloseHandle(p);
++        if ok {
++            (a.dwHighDateTime as u64) << 32 | a.dwLowDateTime as u64
++        } else {
++            0
++        }
++    }
++}
++fn identity(window: isize) -> Option<Identity> {
++    if !wins::exists(window) {
++        return None;
++    }
++    let h = hwnd(window);
++    let pid = wins::pid(h);
++    Some(Identity { hwnd: window, pid, started: started(pid), class: class(h) })
++}
++
++fn screens() -> Vec<Edges> {
++    util::monitors().iter().map(|m| [m.x, m.y, m.x + m.w, m.y + m.h]).collect()
++}
++/// Left, top, right and bottom, the invisible edges included.
++pub fn rect_of(window: isize) -> Edges {
++    let mut r = RECT::default();
++    let _ = unsafe { GetWindowRect(hwnd(window), &mut r) };
++    [r.left, r.top, r.right, r.bottom]
++}
++fn state(window: isize) -> State {
++    let h = hwnd(window);
++    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
++    unsafe {
++        let _ = GetWindowPlacement(h, &mut p);
++        let minimized = IsIconic(h).as_bool();
++        let maximized = IsZoomed(h).as_bool() || minimized && p.flags.contains(WPF_RESTORETOMAXIMIZED);
++        let n = p.rcNormalPosition;
++        State { rect: rect_of(window), normal: [n.left, n.top, n.right, n.bottom], maximized, minimized }
++    }
++}
++/// What Windows says about its cloak: 1 by the app, 2 by the shell, 4 inherited, 0 none.
++pub fn cloaked(window: isize) -> u32 {
++    let mut v = 0u32;
++    unsafe {
++        let _ = DwmGetWindowAttribute(hwnd(window), DWMWA_CLOAKED, &mut v as *mut _ as _, 4);
++    }
++    v
++}
++/// The window itself is not asked: windows on other virtual desktops are cloaked by the shell
++/// too.
++pub fn on_current_desktop(window: isize) -> bool {
++    thread_local!(static DESKTOPS: OnceCell<Option<IVirtualDesktopManager>> = const { OnceCell::new() });
++    DESKTOPS.with(|d| {
++        let manager = d.get_or_init(|| unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok() });
++        manager.as_ref().is_none_or(|m| unsafe { m.IsWindowOnCurrentVirtualDesktop(hwnd(window)) }.map_or(true, |on| on.as_bool()))
++    })
++}
++fn parked(window: isize) -> bool {
++    hidden::off_screen(rect_of(window), &screens())
++}
++
++/// Most of these calls only ask; give the other program time to do it.
++fn wait_for(time: Duration, mut done: impl FnMut() -> bool) -> bool {
++    let since = Instant::now();
++    loop {
++        if done() {
++            return true;
++        }
++        if since.elapsed() >= time {
++            return false;
++        }
++        std::thread::sleep(Duration::from_millis(15));
++    }
++}
++
++/// Ask for a new place and size. A program that hangs moves when it is back.
++pub fn move_window(window: isize, r: Edges) -> windows::core::Result<()> {
++    unsafe { SetWindowPos(hwnd(window), None, r[0], r[1], r[2] - r[0], r[3] - r[1], SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS) }
++}
++
++/// Is it hidden by one of our ways, as far as Windows can tell?
++fn in_effect(window: isize, method: Method) -> bool {
++    match method {
++        Method::Shell => cloaked(window) != 0,
++        Method::Park => parked(window),
++        _ => false,
++    }
++}
++fn apply(window: isize, method: Method) -> Result<(), String> {
++    match method {
++        Method::Shell => shellcloak::cloak(hwnd(window), true),
++        Method::Park => {
++            let r = rect_of(window);
++            let (x, y) = hidden::park_at(&screens(), r[0]);
++            move_window(window, [x, y, x + r[2] - r[0], y + r[3] - r[1]]).map_err(|e| format!("SetWindowPos: {e}"))
++        }
++        _ => Err("not a way of hiding that is used".into()),
++    }
++}
++fn forget(window: isize, method: Method) -> Result<(), String> {
++    change(|all| all.retain(|e| !(e.who.hwnd == window && e.method == method)))
++}
++
++/// Write the window down, then hide it; nothing is touched if it cannot be written down. `back`
++/// is where it should be when it comes back, if not where it is. Asking again for a window that
++/// is hidden already does no harm.
++pub fn hide(window: isize, back: Option<Edges>) -> Result<Method, String> {
++    alone(|| hide_in_turn(window, back))
++}
++fn hide_in_turn(window: isize, back: Option<Edges>) -> Result<Method, String> {
++    let who = identity(window).ok_or("the window is gone")?;
++    let known: Vec<Method> = recorded()?.iter().filter(|e| e.who == who).map(|e| e.method).collect();
++    if let Some(m) = known.iter().find(|m| in_effect(window, **m)) {
++        return Ok(*m);
++    }
++    if wins::hung(window) {
++        return Err("the window does not answer; left alone".into());
++    }
++    // What somebody else hid is not ours to bring back.
++    if known.is_empty() && cloaked(window) != 0 {
++        return Err("the window is cloaked already; left alone".into());
++    }
++    let mut was = state(window);
++    if let Some(back) = back {
++        was.rect = back;
++    }
++    let mut why = String::new();
++    for method in [Method::Shell, Method::Park] {
++        change(|all| hidden::add(all, Entry { who: who.clone(), was, method }))?;
++        match apply(window, method) {
++            Ok(()) => return Ok(method),
++            Err(e) => why = e,
++        }
++        if !in_effect(window, method) {
++            forget(window, method)?;
++        }
++    }
++    Err(why)
++}
++
++fn set_normal_place(h: HWND, was: State) -> Result<(), String> {
++    let [left, top, right, bottom] = was.normal;
++    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
++    unsafe { GetWindowPlacement(h, &mut p) }.map_err(|e| format!("GetWindowPlacement: {e}"))?;
++    p.flags = WPF_ASYNCWINDOWPLACEMENT;
++    if was.maximized {
++        p.flags |= WPF_RESTORETOMAXIMIZED;
++    }
++    p.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
++    p.rcNormalPosition = RECT { left, top, right, bottom };
++    unsafe { SetWindowPlacement(h, &p) }.map_err(|e| format!("SetWindowPlacement: {e}"))
++}
++/// Where a parked window goes back to. The screen it was on may be gone by now.
++fn home(was: Edges) -> Edges {
++    let screens = screens();
++    if !hidden::off_screen(was, &screens) {
++        return was;
++    }
++    let first = screens.first().copied().unwrap_or_default();
++    let (x, y) = (first[0] + 60, first[1] + 60);
++    [x, y, x + was[2] - was[0], y + was[3] - was[1]]
++}
++
++/// Bring one entry back. It stays in the record until it is back or its window is gone.
++fn restore_entry(e: &Entry) -> Result<(), String> {
++    let window = e.who.hwnd;
++    if identity(window).as_ref() != Some(&e.who) {
++        return forget(window, e.method);
++    }
++    // Some of these calls wait for the other program; a hung one must not stop the rest.
++    if wins::hung(window) {
++        return Err("the window does not answer".into());
++    }
++    let h = hwnd(window);
++    match e.method {
++        // Its word is taken for it: a window on another virtual desktop stays cloaked by that.
++        Method::Shell if cloaked(window) != 0 => {
++            shellcloak::cloak(h, false)?;
++            // An Explorer that has just started may say yes and do nothing.
++            if on_current_desktop(window) && !wait_for(Duration::from_millis(500), || cloaked(window) & 2 == 0) {
++                return Err("asked, but it is still cloaked".into());
++            }
++        }
++        // Minimised while it was parked: moving it would only move its icon.
++        Method::Park if unsafe { IsIconic(h).as_bool() } => {
++            set_normal_place(h, e.was)?;
++        }
++        Method::Park => {
++            // Told twice: on a screen with another scale it changes its size by itself.
++            for _ in 0..2 {
++                move_window(window, home(e.was.rect)).map_err(|e| format!("SetWindowPos: {e}"))?;
++            }
++            if !wait_for(Duration::from_millis(1500), || !parked(window)) {
++                return Err("asked, but it did not come back".into());
++            }
++        }
++        _ => {}
++    }
++    forget(window, e.method)
++}
++
++/// Bring one window back.
++pub fn show(window: isize) -> Result<(), String> {
++    alone(|| {
++        let mut result = Ok(());
++        for e in recorded()?.iter().rev().filter(|e| e.who.hwnd == window) {
++            result = restore_entry(e).and(result);
++        }
++        result
++    })
++}
++/// The windows that are written down, and how each was hidden.
++pub fn written_down() -> Vec<(isize, Method)> {
++    recorded().unwrap_or_default().iter().map(|e| (e.who.hwnd, e.method)).collect()
++}
++/// Is anything written down as hidden?
++pub fn pending() -> bool {
++    journal().exists()
++}
++/// Everything in the record, the newest first. Gives back how many came back and what did not.
++/// Safe to call at any time, from any process.
++pub fn restore_all() -> (usize, Vec<String>) {
++    let all = match recorded() {
++        Ok(all) => all,
++        Err(why) => return (0, vec![why]),
++    };
++    if !all.is_empty() {
++        // For the shell's cloak. A thread that has COM already keeps what it has.
++        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
++    }
++    let mut ok = 0;
++    let mut bad = vec![];
++    for e in all.iter().rev() {
++        match alone(|| restore_entry(e)) {
++            Ok(()) => ok += 1,
++            Err(why) => bad.push(format!("window {:#x} ({}, {}): {why}", e.who.hwnd, e.who.class, e.method.name())),
++        }
++    }
++    (ok, bad)
++}
+diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
+index 712b5361464939ea2b2bf9214f091efb87c6d26b..6db777066bc6b738914549b31bbac0f699876e17 100644
+--- a/crates/platform/src/lib.rs
++++ b/crates/platform/src/lib.rs
+@@ -7,6 +7,7 @@ pub mod apps;
+ pub mod audio;
+ pub mod clipboard;
+ pub mod files;
++pub mod hide;
+ pub mod image;
+ pub mod keys;
+ pub mod media;
+@@ -14,6 +15,7 @@ pub mod net;
+ pub mod notify;
+ pub mod power;
+ pub mod privacy;
++pub mod shellcloak;
+ pub mod sqlite;
+ pub mod stats;
+ pub mod taskbar;
+diff --git a/crates/platform/examples/hideprobe/shell.rs b/crates/platform/src/shellcloak.rs
+similarity index 100%
+rename from crates/platform/examples/hideprobe/shell.rs
+rename to crates/platform/src/shellcloak.rs
+diff --git a/crates/shell/src/guard.rs b/crates/shell/src/guard.rs
+index 5f1a4fb9e63516813afdfeea8fb7a66fc76cf2e9..5861a8fd7253eac72cba9489c0b20fbfa2100ec4 100644
+--- a/crates/shell/src/guard.rs
++++ b/crates/shell/src/guard.rs
+@@ -1,6 +1,6 @@
+ //! A second, tiny process that waits for the first one to end. However that happens, the
+-//! Windows taskbar comes back.
+-use smooth_platform::{taskbar, util};
++//! Windows taskbar comes back, and so does every window that was hidden.
++use smooth_platform::{hide, taskbar, util};
+ use std::os::windows::process::CommandExt;
+ use std::process::Command;
+ use std::time::Duration;
+@@ -30,6 +30,7 @@ pub fn detach(pid: u32) {
+ pub fn watch(pid: u32) {
+     let code = unsafe {
+         let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
++            hide::restore_all();
+             return taskbar::restore();
+         };
+         // Holds almost nothing in memory while it waits.
+@@ -41,8 +42,9 @@ pub fn watch(pid: u32) {
+         let _ = CloseHandle(p);
+         (code, util::now() - started)
+     };
+-    // The next copy may be there already. It looks after the taskbar itself.
++    // The next copy may be there already. It looks after the taskbar and the windows itself.
+     if !running() {
++        hide::restore_all();
+         taskbar::restore();
+     }
+     let second = Duration::from_secs(1);
+@@ -56,13 +58,14 @@ pub fn watch(pid: u32) {
+         }
+         return;
+     }
+-    // Explorer itself may be down, or just starting. Wait until there is a taskbar to give back,
+-    // unless another copy has taken over.
++    // Explorer itself may be down, or just starting. Wait until there is a taskbar to give back
++    // and the hidden windows can be reached, unless another copy has taken over.
+     for _ in 0..600 {
+-        if !taskbar::hidden() || running() {
++        if !taskbar::hidden() && !hide::pending() || running() {
+             break;
+         }
+         std::thread::sleep(second);
++        hide::restore_all();
+         taskbar::restore();
+         if !taskbar::hidden() {
+             std::thread::sleep(second * 2);
+diff --git a/crates/shell/src/install.rs b/crates/shell/src/install.rs
+index 297de15f8c8185c5f8cbb2c07d58af38eaa05c84..dadcf3e38362f17423b3c4d8c9c35b09a399ac5f 100644
+--- a/crates/shell/src/install.rs
++++ b/crates/shell/src/install.rs
+@@ -124,6 +124,7 @@ pub fn uninstall() -> Done {
+     let to = home().join("smooth.exe");
+     call(Call::Quit);
+     std::thread::sleep(Duration::from_millis(1500));
++    smooth_platform::hide::restore_all();
+     taskbar::restore();
+     let _ = claude_undo();
+     set_autostart(false)?;
+@@ -133,7 +134,8 @@ pub fn uninstall() -> Done {
+     }
+     util::reg_delete_tree(HKEY_CURRENT_USER, REMOVE);
+     // A folder chosen by a variable may hold more than our files.
+-    let ours = std::env::var_os("SMOOTH_HOME").is_none() && util::data_dir().exists();
++    // What says which windows are still hidden is not thrown away.
++    let ours = std::env::var_os("SMOOTH_HOME").is_none() && util::data_dir().exists() && !smooth_platform::hide::pending();
+     if ours && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
+         let _ = std::fs::remove_dir_all(util::data_dir());
+     }
+diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
+index f657bf5855a2b4a79309e0480a940fc7101312a2..02e2c2c25530dc39141f78d4cc4cd8e4347ec852 100644
+--- a/crates/shell/src/main.rs
++++ b/crates/shell/src/main.rs
+@@ -22,7 +22,7 @@ mod update;
+ mod views;
+ mod win;
+ 
+-use smooth_platform::{taskbar, util};
++use smooth_platform::{hide, taskbar, util};
+ use std::time::{Duration, Instant};
+ use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+ use windows::Win32::UI::HiDpi::*;
+@@ -31,7 +31,7 @@ const HELP: &str = "smooth [option]
+   (nothing)     start, or open the settings of the running copy
+   --try         start beside the Windows taskbar: nothing is hidden, no keys are taken
+   --quit        end the running copy
+-  --restore     bring the Windows taskbar back
++  --restore     bring the Windows taskbar and hidden windows back
+   --install     copy to your programs, with a shortcut
+   --uninstall   remove that copy
+   --version";
+@@ -67,7 +67,10 @@ fn main() {
+         "--watch" => guard::watch(arg(1).parse().unwrap_or(0)),
+         taskbar::PLACE => taskbar::place(&args[1..]),
+         "--handover" => update::hand_over(arg(1).parse().unwrap_or(0), arg(2), &args[3.min(args.len())..]),
+-        "--restore" => taskbar::restore(),
++        "--restore" => {
++            hide::restore_all();
++            taskbar::restore();
++        }
+         "--quit" => {
+             // Come back only when it is gone, so that whatever follows can start a new one.
+             if let Some(pid) = win::call(win::Call::Quit) {
+@@ -99,6 +102,8 @@ fn run(trial: bool) {
+     let var = |k: &str| std::env::var(k).ok();
+     let screens = var("SMOOTH_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));
+     let how = app::Run { trial, hands_off: var("SMOOTH_TEST").is_some(), screens };
++    // A copy that did not end properly may have left windows hidden.
++    hide::restore_all();
+     if !trial {
+         // A copy that did not end properly may have left the taskbar hidden.
+         taskbar::give_back(PATIENCE);
+@@ -113,11 +118,13 @@ fn run(trial: bool) {
+     match std::panic::catch_unwind(|| app::start(how)) {
+         Ok(Ok(())) => {}
+         Ok(Err(e)) => {
++            hide::restore_all();
+             taskbar::give_back(PATIENCE);
+             install::failed(&e);
+             std::process::exit(1);
+         }
+         Err(_) => {
++            hide::restore_all();
+             taskbar::give_back(PATIENCE);
+             std::process::exit(guard::PANIC as i32);
+         }

@@ -1,0 +1,1275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 07:28:22 +0700
+Subject: [PATCH 7/7] Add Window Manager mode
+
+A setting under General chooses Desktop (as before) or Window Manager, in
+which every screen has a strip of columns that scrolls, after niri.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EFEvDwEGrFNFA8ct8DfG76
+---
+ crates/core/src/config.rs          |   6 +
+ crates/core/src/pl.txt             |   4 +
+ crates/core/src/strip.rs           |  21 +-
+ crates/platform/src/lib.rs         |   1 +
+ crates/platform/src/wins.rs        |  21 +-
+ crates/platform/src/wm.rs          | 495 +++++++++++++++++++++++++++++
+ crates/shell/src/app.rs            |  43 ++-
+ crates/shell/src/input.rs          |   2 +-
+ crates/shell/src/jobs.rs           |   2 +
+ crates/shell/src/main.rs           |   1 +
+ crates/shell/src/manage.rs         | 328 +++++++++++++++++++
+ crates/shell/src/views/settings.rs |  27 +-
+ 12 files changed, 925 insertions(+), 26 deletions(-)
+ create mode 100644 crates/platform/src/wm.rs
+ create mode 100644 crates/shell/src/manage.rs
+
+diff --git a/crates/core/src/config.rs b/crates/core/src/config.rs
+index 11a894c66ccb3329d8a243d8e43ff23cf53788a3..9062ce36698cff94bffbbf5ac814e0b375bcbf08 100644
+--- a/crates/core/src/config.rs
++++ b/crates/core/src/config.rs
+@@ -16,6 +16,10 @@ macro_rules! choice {
+ }
+ 
+ choice!(Edge { Bottom, Top });
++choice!(
++    /// How windows are treated. `Desktop`: left where they are put. `Window`: side by side in a strip that scrolls.
++    Mode { Desktop, Window }
++);
+ choice!(
+     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
+     /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
+@@ -148,6 +152,7 @@ pub struct General {
+     pub welcomed: bool,
+     /// Ask GitHub for new versions.
+     pub updates: bool,
++    pub mode: Mode,
+ }
+ 
+ #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+@@ -301,6 +306,7 @@ impl Default for General {
+             week_starts_monday: true,
+             welcomed: false,
+             updates: true,
++            mode: Mode::Desktop,
+         }
+     }
+ }
+diff --git a/crates/core/src/pl.txt b/crates/core/src/pl.txt
+index c26016b0f9075daf982a23a4a88ebef89f0653db..d8d463bb2fe5ffdba14ff4a4e49fa3b869e55c21 100644
+--- a/crates/core/src/pl.txt
++++ b/crates/core/src/pl.txt
+@@ -229,6 +229,10 @@ Week starts on Monday = Tydzień zaczyna się w poniedziałek
+ Start with Windows = Uruchamiaj razem z Windows
+ Replace the taskbar = Zastąp pasek zadań
+ The Windows taskbar hides while this runs = Pasek zadań Windows jest ukryty, gdy program działa
++Desktop = Pulpit
++Window Manager = Menedżer okien
++In Window Manager mode windows stand side by side in a strip that scrolls = W trybie menedżera okien okna stoją obok siebie na przewijanym pasie
++In Window Manager mode the bar stays and keeps its space. = W trybie menedżera okien pasek zostaje na miejscu i zachowuje swoją przestrzeń.
+ Keep space for the bar = Zostaw miejsce na pasek
+ Maximised windows end above it = Zmaksymalizowane okna kończą się nad nim
+ Step aside for games = Ustępuj miejsca grom
+diff --git a/crates/core/src/strip.rs b/crates/core/src/strip.rs
+index 016cadc961913e7d4f35dea42aa0c46f477b141f..866532332569c112396fe94b13c7e3daf7d00454 100644
+--- a/crates/core/src/strip.rs
++++ b/crates/core/src/strip.rs
+@@ -384,8 +384,10 @@ impl Desk {
+     pub fn dropped(&mut self, id: Id, was: Edges, is: Edges, screens: &[Screen]) {
+         let Some((s, c, _)) = self.find(id) else { return };
+         let width = |e: Edges| e[2] - e[0];
+-        let height = |e: Edges| e[3] - e[1];
+-        if (width(is) - width(was)).abs() > SLACK {
++        let stayed = |side: usize| (is[side] - was[side]).abs() <= SLACK;
++        // Dragging an edge leaves the other side where it was. A window that was moved to a screen
++        // with another scale changes its width too, but keeps neither side.
++        if (width(is) - width(was)).abs() > SLACK && (stayed(0) || stayed(2)) {
+             if let Some(screen) = screens.iter().find(|x| x.name == self.strips[s].output) {
+                 let room = (screen.width() - self.gap).max(1);
+                 self.set_share(id, (width(is) + self.gap) as f32 / room as f32);
+@@ -393,9 +395,8 @@ impl Desk {
+             }
+             return;
+         }
+-        let moved = (is[0] - was[0]).abs() > SLACK || (is[1] - was[1]).abs() > SLACK;
+-        // A new height alone is put right again.
+-        if !moved || (height(is) - height(was)).abs() > SLACK {
++        // Moved, sideways or up and down. A new height alone is put right again.
++        if (stayed(0) || stayed(2)) && (stayed(1) || stayed(3)) {
+             return;
+         }
+         let (x, y) = ((is[0] + is[2]) / 2, (is[1] + is[3]) / 2);
+@@ -730,6 +731,16 @@ mod tests {
+         assert_eq!(d.focused(), Some(2));
+     }
+     #[test]
++    fn a_window_that_changes_size_on_the_way_to_another_screen_still_moves_there() {
++        let s = two();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1]);
++        d.arrange(&s);
++        d.dropped(1, [0, 0, 960, 1000], [2400, 30, 3840, 1080], &s);
++        assert_eq!(d.output(1), Some("b"));
++        assert_eq!(at(&d.arrange(&s), 1), [1920, 0, 3200, 1000]);
++    }
++    #[test]
+     fn a_dragged_edge_sets_the_width() {
+         let s = one();
+         let mut d = desk(&s);
+diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
+index 6db777066bc6b738914549b31bbac0f699876e17..8b1731d0ef441f33b77a4f10d46da34f1d61764a 100644
+--- a/crates/platform/src/lib.rs
++++ b/crates/platform/src/lib.rs
+@@ -24,6 +24,7 @@ pub mod util;
+ pub mod wallpaper;
+ pub mod web;
+ pub mod wins;
++pub mod wm;
+ 
+ use std::sync::Arc;
+ 
+diff --git a/crates/platform/src/wins.rs b/crates/platform/src/wins.rs
+index 5edf8c7659d02b0822047d16e79e9d6f65e30c0d..2f3603a93b98f7d855dd0161db590ee7ae2ad03f 100644
+--- a/crates/platform/src/wins.rs
++++ b/crates/platform/src/wins.rs
+@@ -46,7 +46,7 @@ pub struct Lister {
+     owners: RefCell<HashMap<isize, Owner>>,
+ }
+ 
+-fn class(h: HWND) -> String {
++pub(crate) fn class(h: HWND) -> String {
+     let mut b = [0u16; 128];
+     let n = unsafe { GetClassNameW(h, &mut b) };
+     String::from_utf16_lossy(&b[..n.max(0) as usize])
+@@ -88,7 +88,7 @@ fn on_taskbar(h: HWND) -> bool {
+             return false;
+         }
+         // Apps may ask the taskbar to leave a window out.
+-        if !GetPropW(h, w!("ITaskList_Deleted")).is_invalid() || cloaked(h) {
++        if !GetPropW(h, w!("ITaskList_Deleted")).is_invalid() || cloaked(h) && !crate::wm::exempt(id(h)) {
+             return false;
+         }
+         !matches!(class(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+@@ -147,7 +147,7 @@ impl Lister {
+                     return None;
+                 }
+                 let o = owners.entry(id(h)).or_insert_with(|| owner_of(h)).clone();
+-                let monitor = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize };
++                let monitor = crate::wm::monitor_of(id(h)).unwrap_or_else(|| unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize });
+                 Some(Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized: unsafe { IsIconic(h).as_bool() }, monitor })
+             })
+             .collect();
+@@ -173,6 +173,7 @@ pub fn exists(h: isize) -> bool {
+     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
+ }
+ pub fn activate(h: isize) {
++    crate::wm::reveal(h);
+     unsafe {
+         let w = hwnd(h);
+         // Windows refuses this for programs that run as administrator, but lets us switch to them,
+@@ -382,6 +383,20 @@ pub fn fullscreen(h: isize) -> Option<isize> {
+         is_fullscreen_window(&class(w), style, IsZoomed(w).as_bool(), r, i.rcMonitor).then_some(m.0 as isize)
+     }
+ }
++/// Has it the look and size of a full-screen window, seen or not?
++pub fn covers_screen(h: isize) -> bool {
++    unsafe {
++        let w = hwnd(h);
++        let ex = WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32);
++        let mut r = RECT::default();
++        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
++        if overlay_style(ex) || GetWindowRect(w, &mut r).is_err() || !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONULL), &mut i).as_bool() {
++            return false;
++        }
++        let style = WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32);
++        is_fullscreen_window(&class(w), style, IsZoomed(w).as_bool(), r, i.rcMonitor)
++    }
++}
+ /// Does what is visible of a window reach into this part of a monitor (`left, top, right, bottom`)?
+ pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> bool {
+     unsafe {
+diff --git a/crates/platform/src/wm.rs b/crates/platform/src/wm.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..47a4f74a892bccf7e0099ece2e92a2521a4f2ff7
+--- /dev/null
++++ b/crates/platform/src/wm.rs
+@@ -0,0 +1,495 @@
++//! Window Manager mode, the side that touches Windows: which windows take part, moving and hiding
++//! them on a thread of its own, and hearing what the window list does not tell.
++//!
++//! The layout itself is in `smooth_core::strip`; nothing here decides where a window goes.
++use crate::util::{self, hwnd, id};
++use crate::{hide, wins, Post};
++use smooth_core::hidden::{Edges, Method};
++use smooth_core::strip::{Kind, Place, Put, Screen};
++use std::cell::{Cell, RefCell};
++use std::collections::{BTreeMap, BTreeSet, HashMap};
++use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++use windows::Win32::Foundation::*;
++use windows::Win32::Graphics::Dwm::*;
++use windows::Win32::Graphics::Gdi::*;
++use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
++use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
++use windows::Win32::UI::Accessibility::*;
++use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
++use windows::Win32::UI::WindowsAndMessaging::*;
++
++/// Windows we have taken out of sight, or are about to.
++static HIDDEN: Mutex<BTreeSet<isize>> = Mutex::new(BTreeSet::new());
++/// On which monitor the layout has each window. A hidden one cannot say by its place.
++static MONITORS: Mutex<BTreeMap<isize, isize>> = Mutex::new(BTreeMap::new());
++/// Windows of which we want to hear that they are gone.
++static WATCHED: Mutex<BTreeSet<isize>> = Mutex::new(BTreeSet::new());
++
++fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
++    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++}
++
++pub fn ours(h: isize) -> bool {
++    locked(&HIDDEN).contains(&h)
++}
++/// Hidden by us, and otherwise where the user is: the bar and the switcher still list it.
++pub fn exempt(h: isize) -> bool {
++    ours(h) && hide::on_current_desktop(h)
++}
++/// Before somebody switches to a window: bring it back if we have hidden it.
++pub fn reveal(h: isize) {
++    if exempt(h) && hide::show(h).is_ok() {
++        locked(&HIDDEN).remove(&h);
++    }
++}
++
++pub fn monitor_of(h: isize) -> Option<isize> {
++    locked(&MONITORS).get(&h).copied()
++}
++pub fn set_monitors(all: BTreeMap<isize, isize>) {
++    *locked(&MONITORS) = all;
++}
++pub fn set_watched(all: BTreeSet<isize>) {
++    *locked(&WATCHED) = all;
++}
++
++/// The screens with the name and the work area of each.
++pub fn screens() -> Vec<(isize, Screen)> {
++    util::monitors()
++        .into_iter()
++        .map(|m| {
++            let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
++            let bounds = [m.x, m.y, m.x + m.w, m.y + m.h];
++            let work = if unsafe { GetMonitorInfoW(HMONITOR(m.id as _), &mut i) }.as_bool() {
++                let r = i.rcWork;
++                [r.left, r.top, r.right, r.bottom]
++            } else {
++                bounds
++            };
++            (m.id, Screen { name: m.name, bounds, work, scale: m.scale })
++        })
++        .collect()
++}
++
++/// What is seen of a window: without the invisible edges that are there to be grabbed.
++pub fn frame(h: isize) -> Edges {
++    let mut q = RECT::default();
++    if unsafe { DwmGetWindowAttribute(hwnd(h), DWMWA_EXTENDED_FRAME_BOUNDS, &mut q as *mut _ as _, size_of::<RECT>() as u32) }.is_ok() {
++        [q.left, q.top, q.right, q.bottom]
++    } else {
++        hide::rect_of(h)
++    }
++}
++/// The place of a window of which that much is to be seen.
++fn window_rect(h: isize, seen: Edges) -> Edges {
++    let (r, f) = (hide::rect_of(h), frame(h));
++    let edge = |d: i32| d.clamp(0, 64);
++    [seen[0] - edge(f[0] - r[0]), seen[1] - edge(f[1] - r[1]), seen[2] + edge(r[2] - f[2]), seen[3] + edge(r[3] - f[3])]
++}
++
++fn zoomed(h: isize) -> bool {
++    unsafe { IsZoomed(hwnd(h)).as_bool() }
++}
++fn iconic(h: isize) -> bool {
++    unsafe { IsIconic(hwnd(h)).as_bool() }
++}
++fn visible(h: isize) -> bool {
++    unsafe { IsWindowVisible(hwnd(h)).as_bool() }
++}
++
++/// How a window of the layout takes part now; `None` when it is gone.
++pub fn kind(h: isize) -> Option<Kind> {
++    if !wins::exists(h) || !visible(h) {
++        return None;
++    }
++    Some(if iconic(h) {
++        Kind::Minimized
++    } else if hide::cloaked(h) != 0 && !exempt(h) {
++        Kind::Elsewhere
++    } else if zoomed(h) || wins::covers_screen(h) {
++        Kind::Big
++    } else {
++        Kind::Normal
++    })
++}
++
++/// Should a window that is not in the layout yet go into it? Dialogs, tool windows, windows of a
++/// fixed size, full-screen programs and programs we may not move are left alone.
++pub fn manageable(h: isize) -> bool {
++    let w = hwnd(h);
++    if !visible(h) || iconic(h) || wins::hung(h) || hide::cloaked(h) != 0 {
++        return false;
++    }
++    unsafe {
++        let style = WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32);
++        let ex = WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32);
++        if !style.contains(WS_THICKFRAME) || style.contains(WS_CHILD) {
++            return false;
++        }
++        if [WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_NOACTIVATE].iter().any(|s| ex.contains(*s)) || ex.contains(WS_EX_TRANSPARENT | WS_EX_LAYERED) {
++            return false;
++        }
++        if GetWindow(w, GW_OWNER).is_ok_and(|o| !o.is_invalid()) || wins::class(w) == "#32770" {
++            return false;
++        }
++        let (pid, own) = (wins::pid(w), GetCurrentProcessId());
++        pid != own && (!wins::elevated(pid) || wins::elevated(own)) && !wins::covers_screen(h)
++    }
++}
++
++/// Restore a maximised window without giving it the keyboard. `true` if it had to be.
++pub fn unmaximize(h: isize) -> bool {
++    zoomed(h) && !wins::hung(h) && unsafe { ShowWindowAsync(hwnd(h), SW_SHOWNOACTIVATE).as_bool() }
++}
++
++/// Is a button of the mouse held? Windows that move under it would be dragged or selected in.
++pub fn button_down() -> bool {
++    [VK_LBUTTON, VK_RBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
++}
++
++/// Is this the desktop itself?
++pub fn is_desktop(h: isize) -> bool {
++    matches!(wins::class(hwnd(h)).as_str(), "Progman" | "WorkerW")
++}
++
++#[derive(Clone, Debug)]
++pub enum Event {
++    /// A window of the layout is gone.
++    Gone,
++    /// The window in front changed its place or size.
++    Moved,
++    /// The user took hold of a window, or of its edge.
++    DragStart(isize),
++    DragEnd(isize),
++    /// Windows that are not where they were put; with what is seen of them now.
++    Misfit(Vec<(isize, Edges)>),
++    /// Windows does not let us move or hide this one.
++    Refused(isize),
++}
++
++enum Order {
++    Apply(Vec<Place>),
++    Release(Vec<Place>, Sender<()>),
++}
++
++/// Moves and hides windows on a thread of its own, since some of that waits for other programs.
++pub struct Arranger {
++    orders: Sender<Order>,
++}
++
++/// How long a program has to get where it was put before we look.
++const SETTLE: Duration = Duration::from_millis(250);
++
++impl Arranger {
++    pub fn start(post: Post<Event>) -> Arranger {
++        let (orders, rx) = channel();
++        let run = move || {
++            // The same kind of thread the probe tried the shell's cloak from.
++            let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
++            let held: HashMap<isize, (Method, Option<Edges>)> = hide::written_down().into_iter().map(|(h, m)| (h, (m, None))).collect();
++            locked(&HIDDEN).extend(held.keys());
++            Hands { post, held, moving: HashMap::new(), settled: HashMap::new() }.work(rx);
++        };
++        if let Err(e) = std::thread::Builder::new().name("arrange".into()).stack_size(512 * 1024).spawn(run) {
++            eprintln!("cannot start a thread: {e}");
++        }
++        Arranger { orders }
++    }
++
++    pub fn apply(&self, places: Vec<Place>) {
++        // Said before it is done, so that the window stays in the lists while it goes.
++        let mut hidden = locked(&HIDDEN);
++        hidden.extend(places.iter().filter(|p| matches!(p.put, Put::Away(_) | Put::Hide)).map(|p| p.id));
++        drop(hidden);
++        let _ = self.orders.send(Order::Apply(places));
++    }
++
++    /// Put windows as said and bring back everything hidden. Waits, but not longer than that; the
++    /// guard does what is not done when the program ends.
++    pub fn release(&self, places: Vec<Place>, time: Duration) -> bool {
++        let (done, answer) = channel();
++        if self.orders.send(Order::Release(places, done)).is_err() {
++            return false;
++        }
++        let since = Instant::now();
++        loop {
++            match answer.recv_timeout(Duration::from_millis(5)) {
++                Ok(()) => return true,
++                Err(RecvTimeoutError::Timeout) if since.elapsed() < time => unsafe {
++                    // Explorer may be waiting for one of our windows. This lets them answer.
++                    let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
++                },
++                Err(_) => return false,
++            }
++        }
++    }
++}
++
++struct Moving {
++    /// What should be seen of it, the place asked for, and where it stood before.
++    want: Edges,
++    to: Edges,
++    from: Edges,
++    since: Instant,
++    looks: u32,
++}
++/// A busy program is given this many times `SETTLE` before its place counts as its answer.
++const LOOKS: u32 = 8;
++
++/// The thread's own side.
++struct Hands {
++    post: Post<Event>,
++    /// What is hidden, how, and where it was last told to be meanwhile.
++    held: HashMap<isize, (Method, Option<Edges>)>,
++    /// Windows that were told to move and have not been looked at yet.
++    moving: HashMap<isize, Moving>,
++    /// Where a window ended up that did not do as asked. It is not asked the same again, or a
++    /// program that puts itself back would be moved for ever.
++    settled: HashMap<isize, (Edges, Edges)>,
++}
++
++impl Hands {
++    fn work(mut self, orders: Receiver<Order>) {
++        loop {
++            // Nothing is waited for unless a window is on its way.
++            let order = match self.moving.values().map(|m| m.since + SETTLE).min() {
++                None => orders.recv().map_err(|_| RecvTimeoutError::Disconnected),
++                Some(due) => orders.recv_timeout(due.saturating_duration_since(Instant::now())),
++            };
++            match order {
++                Ok(Order::Apply(places)) => self.apply(&places),
++                Ok(Order::Release(places, done)) => {
++                    self.apply(&places);
++                    for h in self.held.keys().copied().collect::<Vec<_>>() {
++                        self.show(h);
++                    }
++                    locked(&HIDDEN).retain(|h| self.held.contains_key(h));
++                    self.moving.clear();
++                    let _ = done.send(());
++                }
++                Err(RecvTimeoutError::Timeout) => self.verify(),
++                Err(RecvTimeoutError::Disconnected) => return,
++            }
++        }
++    }
++
++    fn show(&mut self, h: isize) {
++        if hide::show(h).is_ok() {
++            self.held.remove(&h);
++            locked(&HIDDEN).remove(&h);
++        }
++    }
++
++    fn hide(&mut self, h: isize, back: Option<Edges>) {
++        // Asked again even if it is hidden: whoever brought it back has struck it off the record.
++        match hide::hide(h, back) {
++            Ok(method) => {
++                let told = self.held.insert(h, (method, back)).and_then(|was| was.1);
++                locked(&HIDDEN).insert(h);
++                // While it is out of sight, it goes where it will be seen.
++                if let (Method::Shell, Some(back)) = (method, back) {
++                    if told != Some(back) && hide::rect_of(h) != back {
++                        let _ = hide::move_window(h, back);
++                    }
++                }
++            }
++            Err(_) => {
++                // One that was hidden before still is, and stays in the lists.
++                if !self.held.contains_key(&h) {
++                    locked(&HIDDEN).remove(&h);
++                }
++                if wins::exists(h) && !wins::hung(h) {
++                    (self.post)(Event::Refused(h));
++                }
++            }
++        }
++    }
++
++    fn apply(&mut self, places: &[Place]) {
++        // Out of sight first, so that nothing is moved in under another.
++        for p in places {
++            match p.put {
++                Put::Away(at) if !iconic(p.id) => self.hide(p.id, Some(window_rect(p.id, at))),
++                Put::Hide => self.hide(p.id, None),
++                _ => {}
++            }
++        }
++        for p in places {
++            let h = p.id;
++            match p.put {
++                Put::At(at) => {
++                    // A parked window comes back first, a cloaked one moves first.
++                    if self.held.get(&h).is_some_and(|x| x.0 == Method::Park) {
++                        self.show(h);
++                    }
++                    self.move_to(h, at);
++                    self.show_if_held(h);
++                }
++                Put::Show => {
++                    self.moving.remove(&h);
++                    self.show_if_held(h);
++                }
++                _ => {
++                    self.moving.remove(&h);
++                }
++            }
++        }
++        // What is no longer part of the layout must not stay hidden.
++        let in_layout = |h: &isize| places.iter().any(|p| p.id == *h);
++        let gone: Vec<isize> = self.held.keys().copied().filter(|h| !in_layout(h)).collect();
++        for h in gone {
++            self.show(h);
++        }
++        self.moving.retain(|h, _| in_layout(h));
++        self.settled.retain(|h, _| in_layout(h));
++    }
++    fn move_to(&mut self, h: isize, at: Edges) {
++        if iconic(h) || zoomed(h) || wins::hung(h) {
++            self.moving.remove(&h);
++            return;
++        }
++        let (to, is) = (window_rect(h, at), hide::rect_of(h));
++        if is == to || self.settled.get(&h) == Some(&(to, is)) {
++            return;
++        }
++        // Told twice: on a screen with another scale it changes its size by itself.
++        match hide::move_window(h, to).and_then(|()| hide::move_window(h, to)) {
++            Ok(()) => {
++                // Asking for the same again does not put off the look at it.
++                if self.moving.get(&h).is_none_or(|m| m.to != to) {
++                    self.moving.insert(h, Moving { want: at, to, from: is, since: Instant::now(), looks: 0 });
++                }
++            }
++            Err(_) => (self.post)(Event::Refused(h)),
++        }
++    }
++    fn show_if_held(&mut self, h: isize) {
++        if self.held.contains_key(&h) {
++            self.show(h);
++        } else {
++            locked(&HIDDEN).remove(&h);
++        }
++    }
++
++    /// Some programs have a smallest size, and some put themselves back.
++    fn verify(&mut self) {
++        let due: Vec<isize> = self.moving.iter().filter(|(_, m)| m.since.elapsed() >= SETTLE).map(|(h, _)| *h).collect();
++        let mut off = vec![];
++        for h in due {
++            let Some(mut m) = self.moving.remove(&h) else { continue };
++            if !wins::exists(h) || !visible(h) || iconic(h) || zoomed(h) || wins::hung(h) {
++                continue;
++            }
++            let rect = hide::rect_of(h);
++            if rect == m.to {
++                continue;
++            }
++            // Not stirred, or not answering: it may not have got to it yet.
++            if m.looks < LOOKS && (rect == m.from || !answers(h)) {
++                (m.since, m.looks) = (Instant::now(), m.looks + 1);
++                self.moving.insert(h, m);
++                continue;
++            }
++            self.settled.insert(h, (m.to, rect));
++            let is = frame(h);
++            if is.iter().zip(m.want).any(|(a, b)| (a - b).abs() > 2) {
++                off.push((h, is));
++            }
++        }
++        if !off.is_empty() {
++            (self.post)(Event::Misfit(off));
++        }
++    }
++}
++
++/// Is its thread taking messages right now?
++fn answers(h: isize) -> bool {
++    unsafe { SendMessageTimeoutW(hwnd(h), WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 50, None).0 != 0 }
++}
++
++thread_local! {
++    static POST: RefCell<Option<Post<Event>>> = const { RefCell::new(None) };
++    static FOLLOWED: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
++}
++
++fn say(e: Event) {
++    POST.with_borrow(|p| {
++        if let Some(p) = p {
++            p(e)
++        }
++    });
++}
++
++unsafe extern "system" fn hook(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
++    if obj != OBJID_WINDOW.0 || child != 0 || h.is_invalid() {
++        return;
++    }
++    match ev {
++        // Our own hiding is a cloak, which is neither of these.
++        EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE => {
++            if locked(&WATCHED).contains(&id(h)) {
++                say(Event::Gone);
++            }
++        }
++        EVENT_SYSTEM_MOVESIZESTART => say(Event::DragStart(id(h))),
++        EVENT_SYSTEM_MOVESIZEEND => say(Event::DragEnd(id(h))),
++        EVENT_SYSTEM_FOREGROUND => follow(h),
++        // Maximised, restored or gone full screen: the program in front is where that happens.
++        EVENT_OBJECT_LOCATIONCHANGE if unsafe { GetAncestor(h, GA_ROOT) } == h => say(Event::Moved),
++        _ => {}
++    }
++}
++/// Places are reported for everything that moves, the pointer included, so listen to one thread only.
++fn follow(h: HWND) {
++    unsafe {
++        if let Some(old) = FOLLOWED.take() {
++            let _ = UnhookWinEvent(old);
++        }
++        let mut pid = 0;
++        let thread = GetWindowThreadProcessId(h, Some(&mut pid));
++        if thread != 0 && pid != GetCurrentProcessId() {
++            let e = EVENT_OBJECT_LOCATIONCHANGE;
++            FOLLOWED.set(Some(SetWinEventHook(e, e, None, Some(hook), 0, thread, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)));
++        }
++    }
++}
++
++/// Hears what the other watcher does not report, only while the mode is on.
++pub struct Watcher {
++    thread: u32,
++}
++impl Watcher {
++    pub fn start(post: Post<Event>) -> Watcher {
++        let (tx, rx) = channel();
++        util::thread("layout events", move || unsafe {
++            POST.set(Some(post));
++            // Or a message to stop could come before there is anywhere to put it.
++            let mut m = MSG::default();
++            let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
++            let _ = tx.send(GetCurrentThreadId());
++            let hooks: Vec<HWINEVENTHOOK> = [(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE), (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND), (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND)]
++                .into_iter()
++                .map(|(a, b)| SetWinEventHook(a, b, None, Some(hook), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS))
++                .collect();
++            follow(GetForegroundWindow());
++            while GetMessageW(&mut m, None, 0, 0).as_bool() {
++                DispatchMessageW(&m);
++            }
++            for h in hooks.into_iter().chain(FOLLOWED.take()) {
++                let _ = UnhookWinEvent(h);
++            }
++        });
++        Watcher { thread: rx.recv().unwrap_or(0) }
++    }
++}
++impl Drop for Watcher {
++    fn drop(&mut self) {
++        if self.thread != 0 {
++            unsafe {
++                let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
++            }
++        }
++    }
++}
+diff --git a/crates/shell/src/app.rs b/crates/shell/src/app.rs
+index 053f23c471893972a27d8c59084f5cf8f953d0c6..1730a61049e72fbebd1807904d6e1ba551dea0df 100644
+--- a/crates/shell/src/app.rs
++++ b/crates/shell/src/app.rs
+@@ -42,6 +42,10 @@ pub enum Tick {
+     /// Something the pill shows has run out.
+     Pill,
+     Windows,
++    /// Put the windows of the layout in place, once the mouse lets go.
++    Arrange,
++    /// Try again to bring back a window that did not answer.
++    Unhide,
+     /// Is anything covering a screen?
+     Look,
+     Cover,
+@@ -191,6 +195,10 @@ pub struct App {
+     /// The screen where the pointer called the bar back.
+     pub revealed: Option<isize>,
+     pub game: bool,
++    /// The layout of the windows; there while Window Manager mode is on.
++    pub wm: Option<crate::manage::Manager>,
++    /// How often it is still tried to bring back what did not come.
++    pub unhide: u8,
+     visible: bool,
+     listening: bool,
+     used: (String, i64),
+@@ -291,6 +299,8 @@ impl App {
+             reached: vec![],
+             revealed: None,
+             game: false,
++            wm: None,
++            unhide: 0,
+             visible: true,
+             listening: false,
+             used: (String::new(), util::now()),
+@@ -553,6 +563,8 @@ impl App {
+                 self.windows();
+                 self.look_around();
+             }
++            Tick::Arrange => self.wm_settle(),
++            Tick::Unhide => self.wm_unhide(),
+             Tick::Passing => {
+                 if let Some(p) = self.passing.take() {
+                     let ours = self.screens.iter().any(|s| s.input == p.holder);
+@@ -729,10 +741,14 @@ impl App {
+                 }
+                 self.reserve();
+                 self.after(Tick::Cover, 1500);
++                if self.wm.is_some() {
++                    self.after(Tick::Windows, 2000);
++                }
+             }
+             Ev::Ending => {
+                 self.screen_time();
+                 self.save();
++                self.wm_show_all(Duration::from_secs(1));
+             }
+             Ev::Call(Call::Quit) => self.quit(),
+             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
+@@ -829,6 +845,7 @@ impl App {
+         if self.screens.iter().any(|s| s.input == h) || h == 0 {
+             return;
+         }
++        self.wm_focus(h);
+         if self.st.active != h {
+             self.screen_time();
+             self.st.active = h;
+@@ -842,6 +859,7 @@ impl App {
+         let st = &mut self.st;
+         match m {
+             Msg::Key(k) => self.key(k),
++            Msg::Layout(e) => self.wm_event(e),
+             Msg::Players(players) => {
+                 st.players = players;
+                 self.dirty |= topic::PLAYERS;
+@@ -1147,6 +1165,10 @@ impl App {
+     }
+     /// Screens came, went or changed size.
+     fn rebuild(&mut self) {
++        // The layout covers every screen, also those without a bar.
++        if self.wm.is_some() {
++            self.after(Tick::Windows, 300);
++        }
+         let same = {
+             let now = self.monitors();
+             now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
+@@ -1174,6 +1196,7 @@ impl App {
+             self.failed += 1;
+             if self.failed == GIVE_BACK && !self.run.trial {
+                 // Nothing to show, so nobody should have to do without the real one.
++                self.wm_stop(Duration::from_secs(2));
+                 keys::stop();
+                 tray::stop();
+                 taskbar::give_back(Duration::ZERO);
+@@ -1210,12 +1233,14 @@ impl App {
+             self.st.tray.clear();
+         }
+         self.reserve();
++        self.wm_mode();
+     }
+     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
+     fn reserve(&mut self) {
+-        let c = &self.st.cfg;
+-        wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
+-        let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
++        let (c, hide) = (&self.st.cfg, self.bar_hides());
++        wins::FOLLOW.store(hide == Hide::Covered, Relaxed);
++        // Windows laid side by side need to know where they may be.
++        let on = self.wm_wanted() || c.bar.reserve_space && hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
+         for s in &mut self.screens {
+             s.reserve(&self.st, on);
+         }
+@@ -1295,6 +1320,7 @@ impl App {
+         }
+         st.attention.retain(|h| owner.contains_key(h));
+         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
++        self.wm_sync();
+         self.activated();
+         if let Some(p) = &self.passing {
+             if let Some(h) = self.st.wins.iter().find(|w| !w.minimized && !p.known.contains(&w.hwnd)).map(|w| w.hwnd) {
+@@ -1305,16 +1331,16 @@ impl App {
+ 
+     /// Step aside on screens where something covers everything; let go of the keys during games.
+     pub fn look_around(&mut self) {
+-        let front = wins::foreground();
++        let (front, hides) = (wins::foreground(), self.bar_hides());
+         let mut covered: Vec<isize> = vec![];
+         self.reached.clear();
+         for s in &self.screens {
+             let reaches = |w: &wins::Win| !w.minimized && wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
+-            if self.st.cfg.bar.hide == Hide::Covered && self.st.wins.iter().any(reaches) {
++            if hides == Hide::Covered && self.st.wins.iter().any(reaches) {
+                 self.reached.push(s.m.id);
+             }
+             // What is in front on that screen decides, not only what has the keyboard.
+-            let top = self.st.wins.iter().find(|w| w.monitor == s.m.id && !w.minimized).map(|w| w.hwnd);
++            let top = self.st.wins.iter().find(|w| w.monitor == s.m.id && !w.minimized && !smooth_platform::wm::ours(w.hwnd)).map(|w| w.hwnd);
+             if [Some(front), top].into_iter().flatten().any(|h| wins::fullscreen(h) == Some(s.m.id)) {
+                 covered.push(s.m.id);
+             }
+@@ -1357,7 +1383,7 @@ impl App {
+             let full = self.covered.contains(&id);
+             self.screens[n].keep_off(&self.st, full);
+             let s = &self.screens[n];
+-            let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
++            let away = full || self.bar_hides() == Hide::Always || self.reached.contains(&id);
+             // It does not leave from under the pointer, except for something that is full screen.
+             if away && !full && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
+                 self.revealed = Some(id);
+@@ -1949,7 +1975,7 @@ impl App {
+         }
+         let g = |c: &Config| {
+             let g = &c.general;
+-            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide)
++            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide, g.mode)
+         };
+         if g(&was) != g(&now) {
+             self.take_over();
+@@ -2025,6 +2051,7 @@ impl App {
+         self.screen_time();
+         self.save();
+         audio::stop_listening();
++        self.wm_stop(Duration::from_secs(2));
+         keys::stop();
+         tray::stop();
+         self.screens.clear();
+diff --git a/crates/shell/src/input.rs b/crates/shell/src/input.rs
+index 49d2a241586b642c0df27066cd6b6c88bea4c073..6cd801ee99e87421798163955d0e261063d80db2 100644
+--- a/crates/shell/src/input.rs
++++ b/crates/shell/src/input.rs
+@@ -206,7 +206,7 @@ impl App {
+     fn drop_window(&mut self) {
+         self.dirty |= topic::VIEW;
+         let Some((win, to)) = self.shown.cargo.take().and_then(|c| Some((c.win, c.to?))) else { return };
+-        if wins::move_to(win, &to) {
++        if self.wm_send(win, &to) || wins::move_to(win, &to) {
+             if !self.run.hands_off {
+                 wins::front(win);
+             }
+diff --git a/crates/shell/src/jobs.rs b/crates/shell/src/jobs.rs
+index 89a7462f22e041df9c537f27a6e47c90ea739903..acf0337a07be6dafa50b9cbb748a85cee0bc2ccc 100644
+--- a/crates/shell/src/jobs.rs
++++ b/crates/shell/src/jobs.rs
+@@ -33,6 +33,8 @@ pub enum Msg {
+     Notes(os::notify::Event),
+     Tray(os::tray::Event),
+     Windows(os::wins::Change),
++    /// What Window Manager mode hears of the windows it lays out.
++    Layout(os::wm::Event),
+     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+     Copied(Copied),
+     /// The pointer moves with something dragged out of the stash.
+diff --git a/crates/shell/src/main.rs b/crates/shell/src/main.rs
+index 02e2c2c25530dc39141f78d4cc4cd8e4347ec852..648e0520d996ee1a4e52db6cb50033ec30794f34 100644
+--- a/crates/shell/src/main.rs
++++ b/crates/shell/src/main.rs
+@@ -9,6 +9,7 @@ mod input;
+ mod install;
+ mod jobs;
+ mod layout;
++mod manage;
+ mod overlay;
+ mod pick;
+ mod render;
+diff --git a/crates/shell/src/manage.rs b/crates/shell/src/manage.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba43c371ba47e187b4429c495d825a8958ed8726
+--- /dev/null
++++ b/crates/shell/src/manage.rs
+@@ -0,0 +1,328 @@
++//! Window Manager mode, the shell's side: keeps the layout in step with the windows there are and
++//! with the one in front, and says what is to be done with them. Where they go is worked out in
++//! `smooth_core::strip`, and doing it is `smooth_platform::wm`.
++use crate::app::{App, Tick};
++use crate::jobs::{Link, Msg};
++use smooth_core::config::{Hide, Mode};
++use smooth_core::hidden::Edges;
++use smooth_core::strip::{Desk, Kind, Put, Screen};
++use smooth_platform::{hide, wins, wm};
++use std::collections::{HashMap, HashSet};
++use std::time::Duration;
++
++pub struct Manager {
++    desk: Desk,
++    worker: wm::Arranger,
++    /// Listens as long as the mode is on.
++    _watcher: wm::Watcher,
++    /// The window the user has hold of.
++    drag: Option<Drag>,
++    /// Windows that Windows does not let us move or hide.
++    refused: HashSet<isize>,
++    /// What was last asked to be seen of each window.
++    asked: HashMap<isize, Edges>,
++}
++
++struct Drag {
++    window: isize,
++    /// What was seen of it when it was taken hold of.
++    was: Edges,
++    over: bool,
++}
++
++/// What has to follow a look at the windows.
++#[derive(Default)]
++struct Then {
++    /// The neighbour of a window that left, to be switched to.
++    switch: Option<isize>,
++    /// Something was asked of a window that takes a moment.
++    again: bool,
++}
++
++fn there(h: isize) -> bool {
++    matches!(wm::kind(h), Some(Kind::Normal | Kind::Big))
++}
++
++impl Manager {
++    fn start(link: &Link) -> Manager {
++        Manager {
++            desk: Desk::default(),
++            worker: wm::Arranger::start(link.post(Msg::Layout)),
++            _watcher: wm::Watcher::start(link.post(Msg::Layout)),
++            drag: None,
++            refused: HashSet::new(),
++            asked: HashMap::new(),
++        }
++    }
++
++    /// The screens as they are now, which the layout is told about.
++    fn screens(&mut self) -> (Vec<isize>, Vec<Screen>) {
++        let (ids, screens): (Vec<isize>, Vec<Screen>) = wm::screens().into_iter().unzip();
++        self.desk.outputs(&screens.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
++        (ids, screens)
++    }
++
++    /// Follow what has happened to the windows. `open` are those of the bar, front to back.
++    fn sync(&mut self, open: &[wins::Win]) -> Then {
++        let (ids, screens) = self.screens();
++        let (mut then, mut next) = (Then::default(), None);
++        for id in self.desk.ids() {
++            let Some(mut kind) = wm::kind(id) else {
++                next = self.desk.remove(id).or(next);
++                continue;
++            };
++            // Hidden while it filled the screen: it still does.
++            if kind == Kind::Normal && self.desk.kind(id) == Some(Kind::Big) && wm::ours(id) {
++                kind = Kind::Big;
++            }
++            let to = self.desk.set_kind(id, kind);
++            // On the way to another virtual desktop the neighbour may be leaving too.
++            if kind == Kind::Minimized {
++                next = to.or(next);
++            }
++        }
++
++        // New ones go to the screen Windows opened them on, in the order they stand there.
++        let mut new: Vec<(usize, i32, isize)> = open
++            .iter()
++            .filter(|w| !self.desk.contains(w.hwnd) && !self.refused.contains(&w.hwnd) && wm::manageable(w.hwnd))
++            .map(|w| (ids.iter().position(|id| *id == w.monitor).unwrap_or(0), wm::frame(w.hwnd)[0], w.hwnd))
++            .collect();
++        new.sort_unstable();
++        let before = self.desk.focused();
++        let many = self.desk.is_empty() || new.len() > 1;
++        for (n, _, h) in new {
++            let Some(screen) = screens.get(n) else { continue };
++            // Many programs open as they were closed, maximised. A new column is half a screen.
++            then.again |= wm::unmaximize(h);
++            self.desk.add(h, &screen.name, Kind::Normal);
++            if many {
++                self.desk.focus(h);
++            }
++        }
++        if let Some(h) = before.filter(|_| many) {
++            self.desk.focus(h);
++        }
++
++        // Windows picks a window to have the keyboard when one leaves; the neighbour is better.
++        // Unless it is something that is not ours to move, like a question the program asks.
++        let front = wins::root_owner(wins::foreground());
++        let stray = front == 0 || !wins::exists(front) || wm::is_desktop(front) || self.desk.contains(front);
++        then.switch = next.filter(|h| stray && there(*h));
++        if let Some(h) = then.switch.or(Some(front).filter(|h| there(*h))) {
++            self.desk.focus(h);
++        }
++
++        if self.drag.as_ref().is_some_and(|d| !self.desk.contains(d.window)) {
++            self.drag = None;
++        }
++        self.refused.retain(|h| wins::exists(*h));
++        wm::set_watched(self.desk.ids().into_iter().collect());
++        then
++    }
++
++    /// Another window is in front. `true` if the view has to follow.
++    fn focus(&mut self, h: isize) -> bool {
++        if self.desk.focused() == Some(h) || !self.desk.contains(h) {
++            return false;
++        }
++        // The one that had the focus is closing or going away; `sync` picks its neighbour.
++        if self.desk.focused().is_some_and(|f| !there(f)) {
++            return false;
++        }
++        self.desk.focus(h)
++    }
++
++    fn arrange(&mut self) {
++        let (ids, screens) = self.screens();
++        let places = self.desk.arrange(&screens);
++        let on = |h| screens.iter().position(|s| Some(s.name.as_str()) == self.desk.output(h));
++        wm::set_monitors(places.iter().filter_map(|p| Some((p.id, ids[on(p.id)?]))).collect());
++        self.asked = places.iter().filter_map(|p| if let Put::At(at) = p.put { Some((p.id, at)) } else { None }).collect();
++        self.worker.apply(places);
++    }
++
++    /// The user let go of a window.
++    fn dropped(&mut self) {
++        let Some(d) = self.drag.take() else { return };
++        let (_, screens) = self.screens();
++        // Snapped to fill the screen is a place Windows chose, not a width.
++        if wm::kind(d.window) == Some(Kind::Normal) {
++            self.desk.dropped(d.window, d.was, wm::frame(d.window), &screens);
++        }
++    }
++
++    /// Windows that are not where they were put. A program that will not be as narrow as asked
++    /// gets a wider column; anything else is left as the program wants it. `true` if that
++    /// changes the layout.
++    fn misfit(&mut self, off: Vec<(isize, Edges)>) -> bool {
++        let (_, screens) = self.screens();
++        let mut changed = false;
++        for (h, is) in off {
++            let Some(want) = self.asked.get(&h) else { continue };
++            let Some(scale) = screens.iter().find(|s| Some(s.name.as_str()) == self.desk.output(h)).map(|s| s.scale) else { continue };
++            if is[2] - is[0] > want[2] - want[0] + 2 {
++                self.desk.set_min(h, (is[2] - is[0]) as f32 / scale);
++                changed = true;
++            }
++        }
++        changed
++    }
++
++    /// Everything seen again and on its screen.
++    fn release(&mut self, time: Duration) {
++        let (_, screens) = self.screens();
++        self.drag = None;
++        let places = self.desk.release(&screens);
++        // The guard brings back what takes longer than this.
++        self.worker.release(places, time);
++        wm::set_monitors(Default::default());
++    }
++}
++
++impl App {
++    pub fn wm_wanted(&self) -> bool {
++        !self.run.trial && self.st.cfg.general.mode == Mode::Window
++    }
++    /// When the bar leaves: never while windows are laid out beside it.
++    pub fn bar_hides(&self) -> Hide {
++        if self.wm_wanted() {
++            Hide::Never
++        } else {
++            self.st.cfg.bar.hide
++        }
++    }
++    /// Turn the mode on or off, as the settings say.
++    pub fn wm_mode(&mut self) {
++        if !self.wm_wanted() {
++            if self.wm.is_some() {
++                self.wm_stop(Duration::from_secs(2));
++                self.after(Tick::Windows, 40);
++            }
++            // What could not be brought back is tried again for a while.
++            if hide::pending() {
++                self.unhide = 30;
++                self.after(Tick::Unhide, 2000);
++            }
++            return;
++        }
++        if self.wm.is_none() {
++            self.wm = Some(Manager::start(&self.link));
++            self.windows();
++        } else {
++            self.wm_arrange();
++        }
++        // The space kept for the bar takes a moment to count.
++        self.after(Tick::Windows, 500);
++    }
++    /// A window that did not answer when the mode was left may do so now.
++    pub fn wm_unhide(&mut self) {
++        if self.wm.is_some() || self.unhide == 0 {
++            return;
++        }
++        self.unhide -= 1;
++        hide::restore_all();
++        if hide::pending() {
++            self.after(Tick::Unhide, 2000);
++        }
++    }
++    /// The list of windows has been read.
++    pub fn wm_sync(&mut self) {
++        // Nothing is moved about under a game.
++        if self.game {
++            return;
++        }
++        let Some(m) = &mut self.wm else { return };
++        let then = m.sync(&self.st.wins);
++        if let Some(h) = then.switch.filter(|_| !self.run.hands_off) {
++            wins::activate(h);
++        }
++        if then.again {
++            self.after(Tick::Windows, 300);
++        }
++        self.wm_arrange();
++    }
++    /// Another window came to the front.
++    pub fn wm_focus(&mut self, h: isize) {
++        if self.wm.as_mut().is_some_and(|m| m.focus(h)) {
++            self.wm_arrange();
++        }
++    }
++    fn wm_arrange(&mut self) {
++        if self.game {
++            return;
++        }
++        let Some(m) = &mut self.wm else { return };
++        if m.drag.is_some() {
++            return;
++        }
++        // Clicking a window that is half out of sight brings it in, but not under a held button.
++        if wm::button_down() {
++            self.after(Tick::Arrange, 60);
++            return;
++        }
++        m.arrange();
++    }
++    /// The time asked for by `wm_arrange` or after a drag has come.
++    pub fn wm_settle(&mut self) {
++        let Some(m) = &mut self.wm else { return };
++        if let Some(d) = &m.drag {
++            if !d.over {
++                return;
++            }
++            m.dropped();
++            self.after(Tick::Windows, 0);
++        }
++        self.wm_arrange();
++    }
++    pub fn wm_event(&mut self, e: wm::Event) {
++        let Some(m) = &mut self.wm else { return };
++        match e {
++            wm::Event::Gone => self.after(Tick::Windows, 40),
++            wm::Event::Moved => self.after(Tick::Windows, 60),
++            // Only one window is dragged at a time, so whatever was held before is over.
++            wm::Event::DragStart(h) => m.drag = m.desk.contains(h).then(|| Drag { window: h, was: wm::frame(h), over: false }),
++            wm::Event::DragEnd(h) => {
++                if let Some(d) = m.drag.as_mut().filter(|d| d.window == h) {
++                    d.over = true;
++                    // Snapping happens after the button is let go.
++                    self.later(Tick::Arrange, 80);
++                }
++            }
++            wm::Event::Misfit(off) => {
++                if m.misfit(off) {
++                    self.wm_arrange();
++                }
++            }
++            wm::Event::Refused(h) => {
++                m.refused.insert(h);
++                m.desk.remove(h);
++                self.wm_arrange();
++            }
++        }
++    }
++    /// A window was dragged from the bar to a screen. `true` if the layout takes it there.
++    pub fn wm_send(&mut self, h: isize, to: &wins::Landing) -> bool {
++        let Some(m) = self.wm.as_mut().filter(|m| m.desk.contains(h)) else { return false };
++        let (ids, screens) = m.screens();
++        let Some(screen) = ids.iter().position(|id| *id == to.monitor).and_then(|n| screens.get(n)) else { return false };
++        // The layout does not move a window that fills the screen; Windows has to be asked for that.
++        let ours_to_move = wm::kind(h) == Some(Kind::Normal);
++        m.desk.send(h, &screen.name);
++        self.wm_arrange();
++        ours_to_move
++    }
++    /// Bring every window back but keep the mode, for when Windows is shutting down.
++    pub fn wm_show_all(&mut self, time: Duration) {
++        if let Some(m) = &mut self.wm {
++            m.release(time);
++        }
++    }
++    /// Leave the mode: every window back where it can be seen.
++    pub fn wm_stop(&mut self, time: Duration) {
++        if let Some(mut m) = self.wm.take() {
++            m.release(time);
++            wm::set_watched(Default::default());
++        }
++    }
++}
+diff --git a/crates/shell/src/views/settings.rs b/crates/shell/src/views/settings.rs
+index 5469830ff01469131473023f6c0a79e395163982..1eeda5b83b64fdab475b862b2dc4adf64e5bf465 100644
+--- a/crates/shell/src/views/settings.rs
++++ b/crates/shell/src/views/settings.rs
+@@ -197,6 +197,11 @@ fn rows(l: &mut List, p: Page) {
+             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
+             l.section("Windows");
+             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
++            l.pick(
++                tr("Mode"),
++                tr("In Window Manager mode windows stand side by side in a strip that scrolls"),
++                picks!(cfg.general.mode, general.mode; tr("Desktop") => Mode::Desktop, tr("Window Manager") => Mode::Window),
++            );
+             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
+             l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
+         }
+@@ -235,15 +240,19 @@ fn rows(l: &mut List, p: Page) {
+                 );
+             }
+             l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
+-            l.pick(
+-                tr("Hide by itself"),
+-                tr("Touch the edge of the screen to bring it back"),
+-                picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
+-            );
+-            match cfg.bar.hide {
+-                Hide::Never => l.toggle(tr("Keep space for the bar"), tr("Maximised windows end above it"), cfg.bar.reserve_space, |c| c.bar.reserve_space ^= true),
+-                Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
+-                Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
++            if cfg.general.mode == Mode::Window {
++                l.note(tr("In Window Manager mode the bar stays and keeps its space."));
++            } else {
++                l.pick(
++                    tr("Hide by itself"),
++                    tr("Touch the edge of the screen to bring it back"),
++                    picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
++                );
++                match cfg.bar.hide {
++                    Hide::Never => l.toggle(tr("Keep space for the bar"), tr("Maximised windows end above it"), cfg.bar.reserve_space, |c| c.bar.reserve_space ^= true),
++                    Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
++                    Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
++                }
+             }
+             l.section(tr("Islands"));
+             l.note(tr("Drag islands along the bar to arrange them."));

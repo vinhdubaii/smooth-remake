@@ -1,0 +1,810 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 26 Dec 2026 18:27:56 +0700
+Subject: [PATCH 5/7] Lay out windows in a scrolling strip of columns
+
+The numbers of Window Manager mode: one strip for each screen, a view that
+moves only as far as it must, and what is to be seen or hidden.
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01EFEvDwEGrFNFA8ct8DfG76
+---
+ crates/core/src/lib.rs   |   1 +
+ crates/core/src/strip.rs | 776 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 777 insertions(+)
+ create mode 100644 crates/core/src/strip.rs
+
+diff --git a/crates/core/src/lib.rs b/crates/core/src/lib.rs
+index 0ba9df9a58b0b115f8ac04b91e0c166599df7d05..b08ac887644efc59d5f75a0ea42b5a9675bb8d26 100644
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -16,6 +16,7 @@ pub mod removal;
+ pub mod search;
+ pub mod stash;
+ pub mod store;
++pub mod strip;
+ pub mod tasks;
+ pub mod toast;
+ pub mod tray_menu;
+diff --git a/crates/core/src/strip.rs b/crates/core/src/strip.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..016cadc961913e7d4f35dea42aa0c46f477b141f
+--- /dev/null
++++ b/crates/core/src/strip.rs
+@@ -0,0 +1,776 @@
++//! Window Manager mode, in numbers only: on each screen a strip of columns that has no end, and
++//! a view that moves along it so that the focused column is seen. A new window never changes the
++//! size of another. Nothing here knows Windows.
++//!
++//! All places are pixels of the desktop, of what is seen of a window.
++use crate::hidden::Edges;
++
++/// A window handle.
++pub type Id = isize;
++
++/// The share of the screen a new column takes.
++pub const NEW: f32 = 0.5;
++
++/// A change of size or place smaller than this is not one the user made.
++const SLACK: i32 = 4;
++
++/// How a window takes part.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Kind {
++    #[default]
++    Normal,
++    /// Maximised or full screen. Windows decides its place, and it is seen only while focused.
++    Big,
++    /// Takes no room until it is back.
++    Minimized,
++    /// On another virtual desktop: takes no room and is not touched.
++    Elsewhere,
++}
++impl Kind {
++    fn present(self) -> bool {
++        matches!(self, Kind::Normal | Kind::Big)
++    }
++}
++
++/// What is to be done with a window.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Put {
++    /// Seen, at this place.
++    At(Edges),
++    /// Out of sight. The place is where it will be when it is seen.
++    Away(Edges),
++    /// Seen, wherever Windows has it.
++    Show,
++    /// Out of sight, wherever it is.
++    Hide,
++    Leave,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Place {
++    pub id: Id,
++    pub put: Put,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub struct Screen {
++    /// Stays the same while the screen is unplugged and plugged in again.
++    pub name: String,
++    /// The whole screen.
++    pub bounds: Edges,
++    /// What the bar leaves of it.
++    pub work: Edges,
++    pub scale: f32,
++}
++impl Screen {
++    fn width(&self) -> i32 {
++        self.work[2] - self.work[0]
++    }
++}
++
++#[derive(Clone, Debug)]
++struct Tile {
++    id: Id,
++    kind: Kind,
++    /// The narrowest it lets itself be, in pixels of a screen with scale 1.
++    min: f32,
++}
++
++#[derive(Clone, Debug)]
++struct Column {
++    /// From top to bottom. One for now; stacking comes with the keys.
++    tiles: Vec<Tile>,
++    active: usize,
++    /// Of the width of the work area.
++    share: f32,
++    /// The screen it was on before that one was unplugged.
++    home: Option<String>,
++}
++impl Column {
++    fn present(&self) -> bool {
++        self.tiles.iter().any(|t| t.kind.present())
++    }
++    fn width(&self, screen: &Screen, gap: i32) -> i32 {
++        let share = ((screen.width() - gap) as f32 * self.share).round() as i32 - gap;
++        let min = self.tiles.iter().filter(|t| t.kind.present()).map(|t| (t.min * screen.scale).ceil() as i32).max().unwrap_or(0);
++        share.max(min).max(1)
++    }
++}
++
++#[derive(Clone, Debug, Default)]
++struct Strip {
++    output: String,
++    columns: Vec<Column>,
++    focus: usize,
++    /// How far along the strip the left edge of the work area is.
++    view: i32,
++    /// The window that, when it goes, gives the focus back to the left.
++    back: Option<Id>,
++}
++
++/// Where the columns of a strip are on a screen, measured along the strip.
++struct Row {
++    /// Left and width, for each column that takes room.
++    spans: Vec<Option<(i32, i32)>>,
++    total: i32,
++}
++
++/// The view that shows a column, moved as little as it takes. A column wider than the screen is
++/// shown from its left edge.
++fn fit(view: i32, width: i32, left: i32, column: i32, gap: i32, total: i32) -> i32 {
++    let pad = ((width - column) / 2).clamp(0, gap);
++    let (a, b) = (left - pad, left + column + pad);
++    let to = if b - a >= width {
++        left
++    } else if view <= a && b <= view + width {
++        view
++    } else if (view - a).abs() <= (view + width - b).abs() {
++        a
++    } else {
++        b - width
++    };
++    // No empty room past either end.
++    to.clamp(0, (total - width).max(0))
++}
++
++fn overlap(a: Edges, b: Edges) -> bool {
++    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
++}
++
++impl Strip {
++    fn row(&self, screen: &Screen, gap: i32) -> Row {
++        let mut at = gap;
++        let spans = self
++            .columns
++            .iter()
++            .map(|c| {
++                c.present().then(|| {
++                    let span = (at, c.width(screen, gap));
++                    at += span.1 + gap;
++                    span
++                })
++            })
++            .collect();
++        Row { spans, total: at }
++    }
++    fn find(&self, id: Id) -> Option<(usize, usize)> {
++        self.columns.iter().enumerate().find_map(|(c, column)| column.tiles.iter().position(|t| t.id == id).map(|t| (c, t)))
++    }
++    fn focused(&self) -> Option<Id> {
++        let c = self.columns.get(self.focus)?;
++        c.tiles.get(c.active).filter(|t| t.kind.present()).map(|t| t.id)
++    }
++    /// The column to go to from `from`: the nearest that takes room, to the left first if asked.
++    fn near(&self, from: usize, left_first: bool) -> Option<usize> {
++        let right = || (from..self.columns.len()).find(|i| self.columns[*i].present());
++        let left = || (0..from.min(self.columns.len())).rev().find(|i| self.columns[*i].present());
++        if left_first {
++            left().or_else(right)
++        } else {
++            right().or_else(left)
++        }
++    }
++    /// Make the tile of a column that takes room its active one.
++    fn settle(&mut self, column: usize) {
++        self.focus = column;
++        let c = &mut self.columns[column];
++        if !c.tiles.get(c.active).is_some_and(|t| t.kind.present()) {
++            c.active = c.tiles.iter().position(|t| t.kind.present()).unwrap_or(0);
++        }
++    }
++    /// Right of the focused column.
++    fn insert(&mut self, column: Column) -> usize {
++        let at = if self.columns.is_empty() { 0 } else { (self.focus + 1).min(self.columns.len()) };
++        self.columns.insert(at, column);
++        at
++    }
++    fn take(&mut self, c: usize) -> Column {
++        let column = self.columns.remove(c);
++        if c < self.focus || self.focus >= self.columns.len() {
++            self.focus = self.focus.saturating_sub(1);
++        }
++        column
++    }
++}
++
++#[derive(Clone, Debug, Default)]
++pub struct Desk {
++    strips: Vec<Strip>,
++    /// The strip that had the focus last.
++    current: usize,
++    pub gap: i32,
++}
++
++impl Desk {
++    fn find(&self, id: Id) -> Option<(usize, usize, usize)> {
++        self.strips.iter().enumerate().find_map(|(s, strip)| strip.find(id).map(|(c, t)| (s, c, t)))
++    }
++    fn tile(&mut self, id: Id) -> Option<&mut Tile> {
++        let (s, c, t) = self.find(id)?;
++        Some(&mut self.strips[s].columns[c].tiles[t])
++    }
++    fn strip(&self, output: &str) -> Option<usize> {
++        self.strips.iter().position(|s| s.output == output)
++    }
++    pub fn contains(&self, id: Id) -> bool {
++        self.find(id).is_some()
++    }
++    pub fn is_empty(&self) -> bool {
++        self.strips.iter().all(|s| s.columns.is_empty())
++    }
++    pub fn ids(&self) -> Vec<Id> {
++        self.strips.iter().flat_map(|s| &s.columns).flat_map(|c| &c.tiles).map(|t| t.id).collect()
++    }
++    pub fn kind(&self, id: Id) -> Option<Kind> {
++        self.find(id).map(|(s, c, t)| self.strips[s].columns[c].tiles[t].kind)
++    }
++    pub fn output(&self, id: Id) -> Option<&str> {
++        self.find(id).map(|(s, ..)| self.strips[s].output.as_str())
++    }
++    pub fn focused(&self) -> Option<Id> {
++        self.strips.get(self.current)?.focused()
++    }
++
++    /// The screens there are, the main one first. Columns of a screen that has gone wait on the
++    /// main one until it is back.
++    pub fn outputs(&mut self, names: &[String]) {
++        if names.is_empty() {
++            return;
++        }
++        let focused = self.focused();
++        let mut old = std::mem::take(&mut self.strips);
++        for name in names {
++            let kept = old.iter().position(|s| s.output == *name).map(|i| old.remove(i));
++            self.strips.push(kept.unwrap_or_else(|| Strip { output: name.clone(), ..Default::default() }));
++        }
++        for gone in old {
++            for mut column in gone.columns {
++                column.home.get_or_insert_with(|| gone.output.clone());
++                self.strips[0].columns.push(column);
++            }
++        }
++        for s in 0..self.strips.len() {
++            let mut c = 0;
++            while c < self.strips[s].columns.len() {
++                let home = self.strips[s].columns[c].home.as_deref().and_then(|h| self.strip(h));
++                match home {
++                    Some(to) => {
++                        let mut column = self.strips[s].take(c);
++                        column.home = None;
++                        if to == s {
++                            self.strips[s].columns.insert(c, column);
++                            c += 1;
++                        } else {
++                            self.strips[to].columns.push(column);
++                        }
++                    }
++                    None => c += 1,
++                }
++            }
++        }
++        self.current = 0;
++        // Put back by hand: nothing was chosen, so where to go back to is not forgotten.
++        if let Some((s, c, t)) = focused.and_then(|id| self.find(id)) {
++            self.current = s;
++            self.strips[s].focus = c;
++            self.strips[s].columns[c].active = t;
++        }
++    }
++
++    /// A new column right of the focused one of that screen. The focus stays where it is, unless
++    /// there was nothing to have it.
++    pub fn add(&mut self, id: Id, output: &str, kind: Kind) {
++        if self.strips.is_empty() || self.contains(id) {
++            return;
++        }
++        let s = self.strip(output).unwrap_or(0);
++        let strip = &mut self.strips[s];
++        let next_to = strip.focused().is_some();
++        let at = strip.insert(Column { tiles: vec![Tile { id, kind, min: 0.0 }], active: 0, share: NEW, home: None });
++        if next_to {
++            strip.back = Some(id);
++        } else {
++            strip.focus = at;
++        }
++    }
++
++    /// Give the focus to a window. `false` if it is not one of ours.
++    pub fn focus(&mut self, id: Id) -> bool {
++        // Saying again what is so changes nothing.
++        if self.focused() == Some(id) {
++            return true;
++        }
++        let Some((s, c, t)) = self.find(id) else { return false };
++        self.current = s;
++        let strip = &mut self.strips[s];
++        strip.focus = c;
++        strip.columns[c].active = t;
++        if strip.back != Some(id) {
++            strip.back = None;
++        }
++        true
++    }
++
++    /// A window is gone. When it had the focus, says which one should have it now.
++    pub fn remove(&mut self, id: Id) -> Option<Id> {
++        let (s, c, t) = self.find(id)?;
++        let had = self.focused() == Some(id) || s == self.current && self.strips[s].focus == c && self.strips[s].columns[c].active == t;
++        let strip = &mut self.strips[s];
++        let back = strip.back == Some(id);
++        if back {
++            strip.back = None;
++        }
++        let was_focus = strip.focus == c;
++        let column = &mut strip.columns[c];
++        column.tiles.remove(t);
++        if column.active > t || column.active >= column.tiles.len() {
++            column.active = column.active.saturating_sub(1);
++        }
++        if column.tiles.is_empty() {
++            strip.take(c);
++            if was_focus {
++                if let Some(to) = strip.near(c, back) {
++                    strip.settle(to);
++                }
++            }
++        }
++        strip.focused().filter(|_| had)
++    }
++
++    /// When a focused window stops taking room, says which one should have the focus instead.
++    pub fn set_kind(&mut self, id: Id, kind: Kind) -> Option<Id> {
++        let (s, c, _) = self.find(id)?;
++        let had = self.focused() == Some(id);
++        self.tile(id)?.kind = kind;
++        let strip = &mut self.strips[s];
++        if kind.present() || strip.focus != c {
++            return None;
++        }
++        if !strip.columns[c].present() {
++            let to = strip.near(c, true)?;
++            strip.settle(to);
++        } else {
++            strip.settle(c);
++        }
++        strip.focused().filter(|_| had)
++    }
++
++    pub fn set_min(&mut self, id: Id, min: f32) {
++        if let Some(t) = self.tile(id) {
++            t.min = min;
++        }
++    }
++
++    pub fn set_share(&mut self, id: Id, share: f32) {
++        if let Some((s, c, _)) = self.find(id) {
++            self.strips[s].columns[c].share = share.clamp(0.1, 4.0);
++        }
++    }
++
++    /// To another screen, right of the focused column there, with the focus.
++    pub fn send(&mut self, id: Id, output: &str) {
++        let (Some((s, c, _)), Some(to)) = (self.find(id), self.strip(output)) else { return };
++        if s != to {
++            let mut column = self.strips[s].take(c);
++            column.home = None;
++            self.strips[to].insert(column);
++        }
++        self.focus(id);
++    }
++
++    /// The user let go of a window after dragging it or its edge. `was` is where it was before,
++    /// `is` where it is now. A new size becomes the width of its column; a new place moves the
++    /// column to where it was put down.
++    pub fn dropped(&mut self, id: Id, was: Edges, is: Edges, screens: &[Screen]) {
++        let Some((s, c, _)) = self.find(id) else { return };
++        let width = |e: Edges| e[2] - e[0];
++        let height = |e: Edges| e[3] - e[1];
++        if (width(is) - width(was)).abs() > SLACK {
++            if let Some(screen) = screens.iter().find(|x| x.name == self.strips[s].output) {
++                let room = (screen.width() - self.gap).max(1);
++                self.set_share(id, (width(is) + self.gap) as f32 / room as f32);
++                self.tile(id).into_iter().for_each(|t| t.min = 0.0);
++            }
++            return;
++        }
++        let moved = (is[0] - was[0]).abs() > SLACK || (is[1] - was[1]).abs() > SLACK;
++        // A new height alone is put right again.
++        if !moved || (height(is) - height(was)).abs() > SLACK {
++            return;
++        }
++        let (x, y) = ((is[0] + is[2]) / 2, (is[1] + is[3]) / 2);
++        let on = |b: Edges| x >= b[0] && x < b[2] && y >= b[1] && y < b[3];
++        let Some(screen) = screens.iter().find(|m| on(m.bounds)).or_else(|| screens.iter().find(|m| m.name == self.strips[s].output)) else { return };
++        let Some(to) = self.strip(&screen.name) else { return };
++        let mut column = self.strips[s].take(c);
++        column.home = None;
++        let strip = &mut self.strips[to];
++        let along = x - screen.work[0] + strip.view;
++        let row = strip.row(screen, self.gap);
++        let at = row.spans.iter().position(|span| span.is_some_and(|(l, w)| l + w / 2 > along)).unwrap_or(strip.columns.len());
++        strip.columns.insert(at, column);
++        self.focus(id);
++    }
++
++    /// Where every window goes. Moves each view so that its focused column is seen.
++    pub fn arrange(&mut self, screens: &[Screen]) -> Vec<Place> {
++        let gap = self.gap;
++        let mut out = vec![];
++        for strip in &mut self.strips {
++            let Some(screen) = screens.iter().find(|s| s.name == strip.output) else { continue };
++            let row = strip.row(screen, gap);
++            let width = screen.width();
++            strip.view = match row.spans.get(strip.focus).copied().flatten() {
++                Some((left, w)) => fit(strip.view, width, left, w, gap, row.total),
++                None => strip.view.clamp(0, (row.total - width).max(0)),
++            };
++            let [work_left, work_top, work_right, work_bottom] = screen.work;
++            for (c, column) in strip.columns.iter().enumerate() {
++                let focused = c == strip.focus;
++                let present = column.tiles.iter().filter(|t| t.kind.present()).count() as i32;
++                let height = if present == 0 { 0 } else { (work_bottom - work_top - gap * (present + 1)) / present };
++                let mut top = work_top + gap;
++                for (t, tile) in column.tiles.iter().enumerate() {
++                    let put = match (tile.kind, row.spans[c]) {
++                        (Kind::Elsewhere, _) => Put::Leave,
++                        (Kind::Minimized, _) | (_, None) => Put::Show,
++                        (kind, Some((left, w))) => {
++                            let y = top;
++                            let place = |view: i32| {
++                                let x = work_left + left - view;
++                                [x, y, x + w, y + height]
++                            };
++                            let now = place(strip.view);
++                            top += height + gap;
++                            if kind == Kind::Big {
++                                if focused && t == column.active {
++                                    Put::Show
++                                } else {
++                                    Put::Hide
++                                }
++                            } else {
++                                // It may hang off the outermost edge, but not onto another screen.
++                                let spills = screens.iter().any(|o| o.name != screen.name && overlap(now, o.bounds));
++                                let seen = focused || now[2] > work_left && now[0] < work_right && !spills;
++                                if seen {
++                                    Put::At(now)
++                                } else {
++                                    Put::Away(place(fit(strip.view, width, left, w, gap, row.total)))
++                                }
++                            }
++                        }
++                    };
++                    out.push(Place { id: tile.id, put });
++                }
++            }
++        }
++        out
++    }
++
++    /// Where every window goes when the mode is left: all seen, and none hanging off its screen.
++    pub fn release(&mut self, screens: &[Screen]) -> Vec<Place> {
++        let mut out = self.arrange(screens);
++        for p in &mut out {
++            let screen = self.output(p.id).and_then(|o| screens.iter().find(|s| s.name == o));
++            p.put = match (p.put, screen) {
++                (Put::At(at) | Put::Away(at), Some(screen)) => Put::At(inside(at, screen.work)),
++                (Put::Hide, _) => Put::Show,
++                (put, _) => put,
++            };
++        }
++        out
++    }
++}
++
++/// Moved, and if need be made smaller, so that all of it lies in `area`.
++fn inside(at: Edges, area: Edges) -> Edges {
++    let w = (at[2] - at[0]).min(area[2] - area[0]);
++    let h = (at[3] - at[1]).min(area[3] - area[1]);
++    let x = at[0].min(area[2] - w).max(area[0]);
++    let y = at[1].min(area[3] - h).max(area[1]);
++    [x, y, x + w, y + h]
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn screen(name: &str, x: i32, w: i32, scale: f32) -> Screen {
++        Screen { name: name.into(), bounds: [x, 0, x + w, 1080], work: [x, 0, x + w, 1000], scale }
++    }
++    fn one() -> Vec<Screen> {
++        vec![screen("a", 0, 1920, 1.0)]
++    }
++    fn two() -> Vec<Screen> {
++        vec![screen("a", 0, 1920, 1.0), screen("b", 1920, 2560, 1.5)]
++    }
++    fn desk(screens: &[Screen]) -> Desk {
++        let mut d = Desk::default();
++        d.outputs(&screens.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
++        d
++    }
++    /// Open windows one after the other, each taking the focus.
++    fn open(d: &mut Desk, output: &str, ids: &[Id]) {
++        for id in ids {
++            d.add(*id, output, Kind::Normal);
++            d.focus(*id);
++        }
++    }
++    fn put(places: &[Place], id: Id) -> Put {
++        places.iter().find(|p| p.id == id).unwrap().put
++    }
++    fn at(places: &[Place], id: Id) -> Edges {
++        match put(places, id) {
++            Put::At(e) => e,
++            other => panic!("{id} is not seen: {other:?}"),
++        }
++    }
++    fn order(d: &mut Desk, s: &[Screen]) -> Vec<Id> {
++        d.arrange(s).iter().map(|p| p.id).collect()
++    }
++
++    #[test]
++    fn an_empty_strip_has_nothing_to_show() {
++        let s = one();
++        let mut d = desk(&s);
++        assert!(d.arrange(&s).is_empty());
++        assert!(d.is_empty());
++        assert_eq!(d.focused(), None);
++        assert_eq!(d.remove(1), None);
++        assert!(!d.focus(1));
++    }
++    #[test]
++    fn a_new_window_takes_half_and_changes_no_other() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1]);
++        assert_eq!(at(&d.arrange(&s), 1), [0, 0, 960, 1000]);
++        open(&mut d, "a", &[2]);
++        let p = d.arrange(&s);
++        assert_eq!((at(&p, 1), at(&p, 2)), ([0, 0, 960, 1000], [960, 0, 1920, 1000]));
++        open(&mut d, "a", &[3]);
++        let p = d.arrange(&s);
++        // The view has moved by one column; the first is out of sight, the others keep their size.
++        assert_eq!((at(&p, 2), at(&p, 3)), ([0, 0, 960, 1000], [960, 0, 1920, 1000]));
++        assert_eq!(put(&p, 1), Put::Away([0, 0, 960, 1000]));
++    }
++    #[test]
++    fn a_new_window_goes_right_of_the_focused_one() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2, 3]);
++        d.focus(1);
++        d.add(4, "a", Kind::Normal);
++        assert_eq!(order(&mut d, &s), [1, 4, 2, 3]);
++        assert_eq!(d.focused(), Some(1), "adding does not take the focus");
++    }
++    #[test]
++    fn the_view_moves_only_as_far_as_it_must() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2, 3, 4]);
++        d.arrange(&s);
++        d.focus(3);
++        // Already in sight: nothing moves.
++        assert_eq!(at(&d.arrange(&s), 3), [0, 0, 960, 1000]);
++        d.focus(2);
++        let p = d.arrange(&s);
++        assert_eq!((at(&p, 2), at(&p, 3)), ([0, 0, 960, 1000], [960, 0, 1920, 1000]));
++        d.focus(1);
++        assert_eq!(at(&d.arrange(&s), 1), [0, 0, 960, 1000]);
++    }
++    #[test]
++    fn closing_the_newest_window_goes_back_to_where_it_was_opened_from() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2]);
++        d.focus(1);
++        // The window is listed before it has the keyboard, and the screens are told in between.
++        d.add(3, "a", Kind::Normal);
++        d.outputs(&["a".into()]);
++        d.focus(1);
++        d.focus(3);
++        d.outputs(&["a".into()]);
++        assert_eq!(d.remove(3), Some(1));
++        assert_eq!(order(&mut d, &s), [1, 2]);
++    }
++    #[test]
++    fn closing_an_older_window_goes_to_the_one_that_slides_into_its_place() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2, 3]);
++        d.focus(2);
++        assert_eq!(d.remove(2), Some(3));
++        assert_eq!(d.remove(3), Some(1), "at the end, the one before");
++        assert_eq!(d.remove(1), None);
++    }
++    #[test]
++    fn closing_a_window_without_the_focus_does_not_move_it() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2, 3]);
++        assert_eq!(d.remove(1), None);
++        assert_eq!(d.focused(), Some(3));
++        let p = d.arrange(&s);
++        assert_eq!((at(&p, 2), at(&p, 3)), ([0, 0, 960, 1000], [960, 0, 1920, 1000]));
++    }
++    #[test]
++    fn a_column_wider_than_the_screen_is_shown_from_its_left_edge() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2]);
++        d.set_min(2, 2400.0);
++        let p = d.arrange(&s);
++        assert_eq!(at(&p, 2), [0, 0, 2400, 1000]);
++        d.focus(1);
++        let p = d.arrange(&s);
++        assert_eq!(at(&p, 1), [0, 0, 960, 1000]);
++        assert_eq!(at(&p, 2), [960, 0, 3360, 1000], "it hangs off the outer edge");
++    }
++    #[test]
++    fn widths_follow_each_screen_and_its_scale() {
++        let s = two();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1]);
++        open(&mut d, "b", &[2]);
++        d.set_min(1, 800.0);
++        d.set_min(2, 1000.0);
++        let p = d.arrange(&s);
++        // Half of 1920 is enough for 800; 1000 at 150 % needs 1500, more than half of 2560.
++        assert_eq!(at(&p, 1), [0, 0, 960, 1000]);
++        assert_eq!(at(&p, 2), [1920, 0, 3420, 1000]);
++    }
++    #[test]
++    fn nothing_is_drawn_onto_another_screen() {
++        let s = two();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2, 3]);
++        d.focus(1);
++        d.set_share(1, 0.4);
++        let p = d.arrange(&s);
++        // The third would reach from 1728 past 1920 into the second screen.
++        assert_eq!(at(&p, 2), [768, 0, 1728, 1000]);
++        assert!(matches!(put(&p, 3), Put::Away(_)));
++        // At the outermost edge of the second screen it may hang off.
++        open(&mut d, "b", &[4, 5]);
++        d.set_share(5, 0.8);
++        d.focus(4);
++        assert_eq!(at(&d.arrange(&s), 5), [3200, 0, 5248, 1000]);
++        // At the edge of the second that touches the first it may not.
++        d.focus(5);
++        assert!(matches!(put(&d.arrange(&s), 4), Put::Away(_)));
++    }
++    #[test]
++    fn a_maximised_window_is_seen_only_with_the_focus() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2]);
++        d.set_kind(2, Kind::Big);
++        assert_eq!(put(&d.arrange(&s), 2), Put::Show);
++        d.focus(1);
++        assert_eq!(put(&d.arrange(&s), 2), Put::Hide);
++    }
++    #[test]
++    fn a_minimised_window_takes_no_room_and_comes_back_to_its_place() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2, 3]);
++        d.focus(2);
++        assert_eq!(d.set_kind(2, Kind::Minimized), Some(1));
++        let p = d.arrange(&s);
++        assert_eq!((at(&p, 1), at(&p, 3)), ([0, 0, 960, 1000], [960, 0, 1920, 1000]));
++        assert_eq!(put(&p, 2), Put::Show);
++        assert_eq!(d.set_kind(2, Kind::Normal), None);
++        assert_eq!(order(&mut d, &s), [1, 2, 3]);
++    }
++    #[test]
++    fn a_window_on_another_desktop_is_left_alone() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2]);
++        d.set_kind(1, Kind::Elsewhere);
++        let p = d.arrange(&s);
++        assert_eq!((put(&p, 1), at(&p, 2)), (Put::Leave, [0, 0, 960, 1000]));
++    }
++    #[test]
++    fn columns_wait_for_their_screen_to_come_back() {
++        let s = two();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1]);
++        open(&mut d, "b", &[2, 3]);
++        d.outputs(&["a".into()]);
++        assert_eq!(d.output(2), Some("a"));
++        assert_eq!(d.focused(), Some(3), "the focus goes with its window");
++        assert_eq!(order(&mut d, &s[..1]), [1, 2, 3]);
++        d.outputs(&["a".into(), "b".into()]);
++        assert_eq!((d.output(1), d.output(2), d.output(3)), (Some("a"), Some("b"), Some("b")));
++        assert_eq!(order(&mut d, &s), [1, 2, 3]);
++        assert_eq!(d.focused(), Some(3));
++    }
++    #[test]
++    fn a_window_dragged_past_another_changes_places_with_it() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2]);
++        d.arrange(&s);
++        d.dropped(2, [960, 0, 1920, 1000], [100, 40, 1060, 1040], &s);
++        // Its middle is at 580, right of the middle of the first column.
++        assert_eq!(order(&mut d, &s), [1, 2]);
++        d.dropped(2, [960, 0, 1920, 1000], [-200, 40, 760, 1040], &s);
++        assert_eq!(order(&mut d, &s), [2, 1]);
++    }
++    #[test]
++    fn a_window_dragged_to_another_screen_stays_there() {
++        let s = two();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2]);
++        d.arrange(&s);
++        d.dropped(2, [960, 0, 1920, 1000], [2400, 0, 3360, 1000], &s);
++        assert_eq!(d.output(2), Some("b"));
++        assert_eq!(d.focused(), Some(2));
++    }
++    #[test]
++    fn a_dragged_edge_sets_the_width() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2]);
++        d.arrange(&s);
++        d.dropped(1, [0, 0, 960, 1000], [0, 0, 640, 1000], &s);
++        d.focus(1);
++        let p = d.arrange(&s);
++        assert_eq!((at(&p, 1), at(&p, 2)), ([0, 0, 640, 1000], [640, 0, 1600, 1000]));
++    }
++    #[test]
++    fn windows_stacked_in_a_column_share_its_height() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1]);
++        d.strips[0].columns[0].tiles.push(Tile { id: 2, kind: Kind::Normal, min: 0.0 });
++        let p = d.arrange(&s);
++        assert_eq!((at(&p, 1), at(&p, 2)), ([0, 0, 960, 500], [0, 500, 960, 1000]));
++        d.focus(2);
++        assert_eq!(d.remove(2), Some(1));
++    }
++    #[test]
++    fn gaps_go_around_every_column() {
++        let s = one();
++        let mut d = desk(&s);
++        d.gap = 16;
++        open(&mut d, "a", &[1, 2]);
++        let p = d.arrange(&s);
++        assert_eq!((at(&p, 1), at(&p, 2)), ([16, 16, 952, 984], [968, 16, 1904, 984]));
++    }
++    #[test]
++    fn leaving_brings_every_window_onto_its_screen() {
++        let s = one();
++        let mut d = desk(&s);
++        open(&mut d, "a", &[1, 2, 3]);
++        d.set_kind(1, Kind::Big);
++        for p in d.release(&s) {
++            match p.put {
++                Put::At(e) => assert!(e[0] >= 0 && e[2] <= 1920, "{e:?}"),
++                put => assert_eq!(put, Put::Show),
++            }
++        }
++    }
++}

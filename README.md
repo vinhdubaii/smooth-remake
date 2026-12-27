@@ -10,14 +10,17 @@ tại commit ghim trong `upstream.env` rồi áp các file trong `patches/`.
 |---|---|---|
 | 0 | Script và GitHub Actions | xong |
 | 1 | Tắt tự cập nhật, hiện phiên bản `0.5.0-niri.N` | xong |
-| 2 | Thử cách ẩn cửa sổ | đã có `hideprobe`, [chờ kết quả chạy thử](docs/stage2-probe.md) |
-| 3 | Công tắc DE/WM, cột và cuộn | chưa |
+| 2 | Thử cách ẩn cửa sổ | xong: cloak của shell, dự phòng bằng cách đẩy ra ngoài màn hình ([`hideprobe`](docs/stage2-probe.md)) |
+| 3 | Công tắc DE/WM, cột và cuộn | đã viết, [chưa kiểm tra trên Windows](docs/stage3-test.md) |
 | 4 | Phím điều khiển | chưa |
 | 5 | Workspace dọc, nhiều màn hình | chưa |
 | 6 | Cài đặt, gap, viền, cửa sổ nổi | chưa |
 | 7 | Animation và overview | chưa |
 
-**Hiện chưa có mode Window Manager.** Bản build giống Smooth gốc, trừ hai điểm ở giai đoạn 1.
+Mặc định là **Desktop** (như Smooth gốc). Bật mode mới ở **Settings → General → Mode → Window Manager**.
+Ở mode này, mỗi màn hình có một dải cột cuộn ngang: cửa sổ mới rộng nửa màn hình, đứng bên phải cửa sổ
+đang chọn và không làm cửa sổ khác đổi cỡ. Chưa có phím tắt riêng; đổi cửa sổ bằng chuột, Alt+Tab
+hoặc thanh bar.
 
 ## GitHub Actions
 
@@ -48,7 +51,8 @@ sửa trong `build/smooth`, `git add`, `git am --continue`, rồi chạy `refres
 
 - Bản này dùng chung thư mục dữ liệu và cách cài đặt với Smooth gốc. Thoát bản gốc (`smooth --quit`)
   trước khi chạy.
-- `smooth.exe --try` chạy cạnh taskbar thường, không chiếm phím. `smooth.exe --restore` hiện lại taskbar.
+- `smooth.exe --try` chạy cạnh taskbar thường, không chiếm phím. `smooth.exe --restore` hiện lại taskbar và
+  các cửa sổ đang bị ẩn. Mode Window Manager không hoạt động với `--try`.
 
 ## Giấy phép
 

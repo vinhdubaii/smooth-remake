@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Sat, 26 Dec 2026 17:47:26 +0700
-Subject: [PATCH 4/4] Add hideprobe, to compare the ways of hiding a window
+Subject: [PATCH 4/7] Add hideprobe, to compare the ways of hiding a window
 
 A standalone example that hides windows of other programs in each way, brings
 them back, and reports what did not come back as it was.
